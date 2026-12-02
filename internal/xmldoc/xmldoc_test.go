@@ -188,6 +188,35 @@ func TestCDATATolerance(t *testing.T) {
 	}
 }
 
+// TestCDATAMultiline 跨行 CDATA(wrap 用来包住一段节点区间当注释)同样按 "]]>" 精确结束，
+// 内部节点不建树；与 shell/acu.awk 的跳过逻辑口径一致。
+func TestCDATAMultiline(t *testing.T) {
+	src := `<R>
+  <Wrapped>
+    <![CDATA[
+    <fake class="PhyHeater" type="instance">
+      <sub type="method">v</sub>
+    </fake>
+    ]]>
+  </Wrapped>
+  <real type="method">v</real>
+</R>`
+	doc, err := Parse([]byte(src))
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	root := doc.Roots[0]
+	if len(root.Children) != 2 || root.Children[0].Tag != "Wrapped" || root.Children[1].Tag != "real" {
+		t.Fatalf("CDATA 未被整段跳过, children=%d", len(root.Children))
+	}
+	if n := len(root.Children[0].Children); n != 0 {
+		t.Fatalf("CDATA 内部节点泄漏进树, children=%d", n)
+	}
+	if _, err := Parse([]byte("<R>\n<![CDATA[\n<fake/>\n</R>")); err == nil {
+		t.Fatal("未闭合 CDATA 应报错")
+	}
+}
+
 // TestPredefinedEntitiesDecodedIntoText 预定义实体/字符引用解码进文本，不建实体节点；
 // 设备外部实体仍保留为实体节点。
 func TestPredefinedEntitiesDecodedIntoText(t *testing.T) {
