@@ -98,7 +98,7 @@ func run(argv []string) int {
 		return 1
 	}
 
-	// 头部与 Python cli.main 逐字节一致(config 按 CWD 解析，见 §7.3)。
+	// config 以可执行文件目录为基准(见 resolveConfigDir)。
 	header := fmt.Sprintf("功能 %s v%s | 模式=%s", feat.ID, feat.Ver(), mode)
 	if len(chambers) > 0 {
 		header += " | 腔室=" + pyStrList(chambers)

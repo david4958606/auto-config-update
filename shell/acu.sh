@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# acu.sh —— 只用 bash/awk/grep/sed 的设备 XML 配置补丁函数库（无 Go/无 Python）。
+# acu.sh —— 只用 bash/awk/grep/sed 的设备 XML 配置补丁函数库
+# VERSION = 0.1.0
 #
 # 用法：
 #   source shell/acu.sh
-#   ACU_CONFIG=config          # 配置根目录（含 Control/、IOBridge/、Setup/ 等），默认 config
-#   ACU_MODE=plan              # plan（默认，只打印不改盘）或 apply
-#   ACU_DIFF=1                 # plan 模式额外打印 unified diff
+#   ACU_CONFIG=config          # 配置根目录，默认 config
+#   ACU_MODE=plan              # plan 或 apply
 #
-# 查询（结果写 stdout，一行一条，TAB 分隔）：
+# 查询：
 #   acu chambers                          腔室根标签列表
 #   acu ch-list                           腔室表：TAG CLASS CONTROL_FILE INTERLOCK_FILE
 #   acu ch-by-class CLASS                 按腔室根 class 定位，如 PVD → Ch1 Ch2 Ch5 Ch6

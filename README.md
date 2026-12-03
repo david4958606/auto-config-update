@@ -14,12 +14,13 @@ make win64    # windows/amd64 -> auto-config-update.exe
 make tar      # 打包二进制、features、doc、README、run.sh、prepare-onsite.sh 及已生成的一键脚本
 ```
 
-约束:工具链须为 Go **1.23.x**;`CGO_ENABLED=0` 纯静态、`GOPROXY=off` 离线可构建。
+约束:工具链须为 Go **1.23.x**;`CGO_ENABLED=0` 纯静态、`GOPROXY=off` 离线可构建
+(完整约束清单见 [INVARIANTS.md](INVARIANTS.md))。
 
 ### 程序版本
 
-程序版本独立维护在 [VERSION](VERSION)，本次新增 `version` 命令的版本为 **1.0.0**。
-发布新版本时修改该文件中的版本号（如 `1.0.1`），再重新构建即可；无需修改 Go 源码或构建参数。
+程序版本独立维护在 [VERSION](VERSION)（tar 包名与编译期嵌入均取自该文件，见 [version.go](version.go)）。
+发布新版本时修改该文件中的版本号，再重新构建即可；无需修改 Go 源码或构建参数。
 Go 的 `go:embed` 会在编译时自动将版本号嵌入二进制，`make` 和直接 `go build` 均生效，
 运行时无需携带 `VERSION` 文件。程序版本与功能 YAML 内的 `version` 分开管理。
 
@@ -286,4 +287,19 @@ python3 tools/export_io_aliases.py --include-single             # 也导出只�
   - `simswitch` —— 批量切换 `config/*Simulated*` 的 `<setSimulated>` 开关
   - `splice` —— 外科式字节拼接写盘
   - `engine` —— steps 编排:逐腔室、逐步、逐实例执行并落盘
+- `shell/` —— 纯 bash + awk 的同类补丁函数库(无 Go/Python 依赖,兼容 CentOS 6 bash 4.1),见 [shell/README.md](shell/README.md)
 - `features/*.yaml` —— 功能定义 · `config/` —— 现场配置(不入库,由交付方提供) · `Makefile` —— 出包脚本
+
+## For Agents and Contributors
+
+- [AGENTS.md](AGENTS.md) —— 仓库导航、授权边界与已知陷阱(先读)
+- [INVARIANTS.md](INVARIANTS.md) —— 硬约束(不可协商)
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) —— 系统设计与组件
+- [docs/SETUP.md](docs/SETUP.md) —— 本地开发环境搭建
+- [docs/TESTING.md](docs/TESTING.md) —— 测试策略与运行方式
+- [CONTRIBUTING.md](CONTRIBUTING.md) —— 提交与分支约定
+
+## 参考
+
+- [PLAN.md](PLAN.md) —— 早期设计方案(历史背景;实现语言已由 Python 改为 Go)
+- [doc/feature-primitives.md](doc/feature-primitives.md) —— Feature YAML 原语参考(随现场包交付)
