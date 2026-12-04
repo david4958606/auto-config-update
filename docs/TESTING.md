@@ -7,7 +7,7 @@
 | 套件 | 命令 | 内容 |
 |---|---|---|
 | Go 单测 | `make test-go`（= `go test ./...`） | main + internal/ 全部包（33 个 *_test.go） |
-| shell 自测 | `make test-shell`（= `bash shell/test.sh`） | acu.sh/acu.awk 通用能力断言（当前 106 项），不绑定具体 features 文件 |
+| shell 自测 | `make test-shell`（= `bash shell/test.sh`） | acu.sh/acu.awk 通用能力断言（当前 159 项），不绑定具体 features 文件 |
 | Python 端到端 | `make test-python` 的一部分 | `test_run_features.py`（run.sh 选单）、`test_prepare_onsite.py`（一键脚本），用替身二进制，不碰真实配置 |
 | Python 单测 | `make test-python` 的一部分 | `tools/test_export_interlocks.py`、`tools/test_export_io_aliases.py` |
 

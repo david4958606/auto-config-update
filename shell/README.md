@@ -99,6 +99,13 @@ acu del-node   "$CTL" 'path:Ch1/AcuDemoNode'        # 删节点（含子树）
 acu add-data   "$CTL" 'path:Ch1/Heater1' Heater1TempB4OffsetAI \
     'dataType="D" accessMode="R" simulated="true" alias="/IO/Ch1Exports/HeaterTempB4OffsetAI"' \
     'Bd=' 'Ch=' 'Accuracy=0.01'
+
+# IO 点位（IO/IOBridge 片段里用，IOF=IO 片段文件，如 $ACU_CONFIG/IO/IO_Ch1）：
+# <NAME ATTRS...> 下带子元素，不注入 type="data"；
+# Bd=auto 沿用同处已有点位板号；尾随 &ENTITY; 渲染成点位内最后一个子节点
+acu add-io     "$IOF" 'path:Ch1/IG' OnOffDO \
+    'dataType="I" accessMode="RW" simulated="" alias="/IO/Ch1Exports/IG_OnOffDO"' \
+    'Bd=auto' 'Ch=4901' 'Min=0' 'Max=1' 'Unit=' '&SimulatedFlag_Ch1;'
 ```
 
 行为约定：
@@ -110,6 +117,16 @@ acu add-data   "$CTL" 'path:Ch1/Heater1' Heater1TempB4OffsetAI \
   方法/节点插入的缩进从同级子节点推断，文件是 CRLF 就写 CRLF，原文件末行没有换行符也保持不加。
 - **删除口径**（与 Go `remove-method` 一致）：`del-method` 按「名字 + 值」全等删除；`VALUE` 省略时
   只删无值（自闭合）方法，`VALUE` 写 `*` 表示同名全删。`has-method` 的 `VALUE` 省略则表示「同名即可」。
+- **`add-io` 与 `add-data`**：都按点位名（tag）判重、只看 anchor 的**直接子节点**（同名点位在更深层不算已存在，
+  同名但属性/子元素不同也判为已存在）；子元素按传入顺序逐行渲染，空值写成对空标签 `<TAG></TAG>`，文本做 XML 转义。
+  `add-io` 不注入 `type="data"`；`add-data` 不识别 `&ENTITY;` 尾随参数、`Bd=auto` 也仍按字面量。
+- **`Bd=auto`（仅 `add-io`）**：优先沿用 anchor 下已有 IO 点位的 `<Bd>`（直接子节点里首个非空），否则按腔室号推断
+  （文件根标签末尾数字，`ChN` → `N*100`），都推不出时渲染 `<Bd></Bd>`；多个 anchor 命中时各自推断。
+- **尾随 `&ENTITY;`（仅 `add-io`）**：写成 `&NAME;` 或 `&NAME` 的尾随参数渲染成点位内**最后一个子节点**
+  （对应 Go 的 `include-entity`，由调用方直接给实体名，不做 glob 解析）。
+- **`add-io` 拒绝的输入（rc=2 且不写盘）**：点位名 / 子元素标签 / 实体名只接受 XML Name 字符；`ATTRS` 必须是
+  `name="value"` 赋值且值内无裸 `<`、`>` 或换行（实体引用照写 `&gt;`）；anchor 无匹配；多个命中里任一 anchor
+  形态不支持（如与其它内容同行）时**整体拒绝**，不输出部分结果。
 - **实体引用**：`add-entity` 在选区末尾追加一行 `&NAME;`（`NAME` 可写成 `&NAME;`），按实体名判重；
   实体须已在 master 中声明。注释/CDATA 内的同名引用不算「已有」。
 - **链式可见**：每次调用都重新读盘，所以 `add-node` 之后再 `add-method` / `add-entity` 能看到刚建的节点
@@ -246,8 +263,9 @@ plan 下互锁在片段副本上按 apply 模拟（新增节点对后续方法�
    如果以后出现跨行开标签，会明确报错而不是误改。`<![CDATA[...]]>` 段例外：可跨行，按注释整段
    跳过（只读容错；本库不生成 CDATA，`wrap` 原语尚未实现）。
 2. 属性值里不能有裸 `>`（现场表达式都写成 `&gt;`）。
-3. 目前只覆盖 `method` / `class` / 普通节点 / 数据点位 / 实体引用的增删改与定位；尚未实现
-   `set-text`（通用文本）、`add-io`、`add-setup`、`add-recipe`、`wrap` 等更复杂原语（可按同样方式继续加）。
+3. 目前只覆盖 `method` / `class` / 普通节点 / 数据点位 / IO 点位 / 实体引用的增删改与定位；尚未实现
+   `set-text`（通用文本）、`add-setup`、`add-recipe`、`wrap` 等更复杂原语（可按同样方式继续加）。
+   `add-io` 总是追加到 anchor 末尾，没有 Go 的 `before`/`after` 相对定位，也不解析 `include-entity` 的 glob。
 4. 编辑执行就地读改写；不提供事务回滚，建议在配置副本上先 plan、再用版本控制/备份兜底。
 5. 依赖 bash ≥ 4.1、POSIX awk（本仓库夹具用 gawk 5.3 验证；脚本未用 gawk 扩展，CentOS 6 的
    gawk 3.1 可用）。不需要 sed/grep 也能工作。
@@ -264,6 +282,11 @@ Go 工具（`auto-config-update`）仍可作为**验证 oracle**。已用本仓�
 | 删有值方法 | `remove-method` | `acu del-method NAME VALUE` |
 | 新建带 class 的节点 | `add-node` | `acu add-node` |
 | 新建数据点位（type="data" + 子元素） | `add-data` | `acu add-data` |
+| 新建 IO 点位（attrs + 子元素 + 实体） | `add-io` | `acu add-io`（未做逐字节对照，见下） |
 | 改方法值 | `set-text` | `acu set-method` |
+
+其中 `add-io` 按 Go 的同一语义实现（判重键、子元素顺序、空值成对标签、`Bd=auto` 推断、实体引用位置），
+但仓库不含现场 `config/`，**尚未做与 Go `apply` 的逐字节差分对照**，只有本库自测覆盖；`add-data` 的
+`Bd=auto`/实体条目与 Go 的差异见上文行为约定。
 
 库本身不读取 YAML、不调用 Go 二进制。

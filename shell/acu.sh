@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # acu.sh —— 只用 bash/awk/grep/sed 的设备 XML 配置补丁函数库
-# VERSION = 0.1.0
+# VERSION = 0.2.0
 #
 # 用法：
 #   source shell/acu.sh
@@ -28,6 +28,9 @@
 #   acu add-node   FILE SELECTOR TAG CLASS [ATTRS...]   新增自闭合节点（幂等，按 tag）
 #   acu add-data   FILE SELECTOR NAME [ATTRS] [TAG=VALUE...]
 #                                                      新增数据点位（type="data" + 子元素，幂等，按 tag）
+#   acu add-io     FILE SELECTOR NAME [ATTRS] [TAG=VALUE...] [&ENTITY;...]
+#                                                      新增 IO 点位（不注入 type="data"；Bd=auto 推断板号；
+#                                                      尾随 &ENTITY; 渲染成点位内最后一个子节点；幂等，按 tag）
 #   acu add-entity FILE SELECTOR ENTITY           追加 &ENTITY; 实体引用（幂等，按实体名）
 #   acu del-node   FILE SELECTOR                  删除节点（含子树）
 #
@@ -78,6 +81,7 @@ _acu_usage() {
   del-class  <FILE> <SELECTOR>
   add-node   <FILE> <SELECTOR> <TAG> <CLASS> [ATTRS...]
   add-data   <FILE> <SELECTOR> <NAME> [ATTRS] [TAG=VALUE...]
+  add-io     <FILE> <SELECTOR> <NAME> [ATTRS] [TAG=VALUE...] [&ENTITY;...]
   add-entity <FILE> <SELECTOR> <ENTITY>   追加 &ENTITY; 实体引用
   del-node   <FILE> <SELECTOR>
 
@@ -320,6 +324,24 @@ acu_add_data() {
     _acu_edit add-data "$file"
 }
 
+# 新增 IO 点位：<NAME ATTRS...> + 子元素 + (&ENTITY;)* + </NAME>（幂等，按 tag 判重）。
+# 与 add-data 的差别：不注入 type="data"；Bd=auto 沿用同处已有点位板号、否则按腔室号 ChN→N*100；
+# 尾随 &ENTITY;（&NAME; 或 &NAME 都可）渲染成点位内最后一个子节点。
+# 点位名 / 子元素标签 / 实体名只接受 XML Name 字符；ATTRS 须形如 name="value"（值内不能有裸 < > 或换行）；
+# 任一不合法或编辑过程出错即返回 2 且不写盘（不会把部分结果当成成功）。
+acu_add_io() {
+    local file=$1 sel=${2:-} name=${3:-} attrs=${4:-}
+    [ -n "$file" ] && [ -n "$name" ] ||
+        { echo '! 用法: add-io FILE SELECTOR NAME [ATTRS] [TAG=VALUE...] [&ENTITY;...]' >&2; return 2; }
+    _acu_init_vars
+    _ACU_SEL=$sel _ACU_NAME=$name _ACU_ATTRS=$attrs
+    if [ $# -gt 4 ]; then
+        shift 4
+        _ACU_CHILDREN=$(printf '%s\n' "$@")
+    fi
+    _acu_edit add-io "$file"
+}
+
 # 在选区末尾追加 &ENTITY; 实体引用（如 SimulatedFlag_Ch1）。
 # ENTITY 可写成 "SimulatedFlag_Ch1" 或 "&SimulatedFlag_Ch1;"；幂等键是实体名。
 acu_add_entity() {
@@ -364,6 +386,7 @@ acu() {
         del-class)     acu_del_class "$@" ;;
         add-node)      acu_add_node "$@" ;;
         add-data)      acu_add_data "$@" ;;
+        add-io)        acu_add_io "$@" ;;
         add-entity)    acu_add_entity "$@" ;;
         del-node)      acu_del_node "$@" ;;
         ''|-h|--help|help) _acu_usage ;;

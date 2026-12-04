@@ -51,16 +51,17 @@ Go feature 定义包含 18 个动作键，另有 `new-file`。`include-entity` �
 | `set-attr` | 有 `set-class` 特例 | 值得做成通用属性修改器，前提是补属性位置和引号处理 |
 | `rename-node` | 未提供 | 同步修改开闭标签成本可控；复杂选择器支持应单独计成本 |
 | `add-element` | 未提供 | 很适合补；必须按 tag、属性和文本判重，不是只按标签 |
-| `add-io` | 未提供 | 与 `add-data` 高度相似，应共享块生成和插入逻辑 |
+| `add-io` | 已有（shell 0.2.0） | 与 `add-data` 共用块渲染与插入；`Bd=auto`、尾随 `&实体;` 已支持；无 `before`/`after` 定位与 `include-entity` glob |
 | `add-comment` | 未提供 | 按原文区间判重并插入，成本较低 |
 | `add-blank` | 未提供 | 可以复用原文扫描与插入；需明确“已有空行”的判定规则 |
 | `new-file` | 未提供统一原语 | shell 擅长；文件存在不覆盖，内容逐字保留，并参与连续 plan 状态 |
 
-最有收益的新增能力是：**通用 `set-attr`、叶子版 `set-text`、`add-element`、`add-io`。**
+最有收益的新增能力是：**通用 `set-attr`、叶子版 `set-text`、`add-element`**（`add-io` 已于 shell 0.2.0 补上）。
 
 实现注意事项：
 
 1. **`add-io` 不宜另起一套实现。** Go 的 IO/data 共用子元素和实体生成逻辑；shell 可抽出通用块渲染函数，分别处理属性、字段和默认值。[Go 实现](../internal/ops/ops.go#L104-L157)
+   —— shell 0.2.0 已按此抽出 `inject_point_block` / `insert_point_block` 供 `add-data`、`add-io` 共用。
 2. **`set-attr` 不宜复制当前 `set-class` 的字符串查找方式。** 应记录属性值位置和引号类型，正确处理空值、转义和补属性。
 3. **`add-element` 不能简单包装 `add-node`。** 同标签、不同属性或文本的元素可以共存；Go 当前属性比较还涉及书写顺序。[元素判重](../internal/ops/ops.go#L677-L711)、[属性比较](../internal/ops/ops.go#L1028-L1037)
 4. **匹配规则应按实际实现核对。** 例如 shell 的 `del-method` 支持 `*` 表示同名全删，Go `remove-method` 没有这一特例；不能仅根据名称认定兼容。

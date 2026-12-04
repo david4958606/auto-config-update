@@ -735,73 +735,182 @@ function op_add_node(  id, c, ln, t, rendered, closeind, extra) {
     finish()
 }
 
-# 解析 ACU_CHILDREN（每行一个 Tag=value；无 "=" 视为空值）。
-function parse_children(  n, i, arr, s, p) {
+# 名字校验：标签名/实体名只接受 XML Name 字符（与 acu.sh add-entity 的实体名校验同口径）。
+# 空白、< > / = 引号 & 等字符会破坏"一行一个元素"的排版或 XML 合法性，一律拒绝而不是悄悄写坏。
+function bad_name(s) {
+    return (s !~ /^[A-Za-z0-9_.:-]+$/)
+}
+
+# 属性串校验（仅 add-io）：必须是若干个 name="value" / name='value' 赋值，值内不能有裸 < > 与换行。
+# 允许值内写实体引用（&gt; / &amp;），与现场配置写法一致；不合规即拒绝，
+# 避免写出 scan() 读不回来的标签——那会让该文件后续所有编辑都被解析告警挡住。
+function bad_attrs(s,  t) {
+    if (s ~ /[\r\n]/) return 1
+    t = s
+    sub(/^[ \t]+/, "", t)
+    sub(/[ \t]+$/, "", t)
+    if (t == "") return 0
+    return (t !~ /^([A-Za-z0-9_.:-]+=("[^"<>]*"|'[^'<>]*')([ \t]+[A-Za-z0-9_.:-]+=("[^"<>]*"|'[^'<>]*'))*)$/)
+}
+
+# 解析 ACU_CHILDREN（每行一个条目）：
+#   TAG=VALUE / TAG  -> 子元素（无 "=" 视为空值，渲染成对空标签）
+#   &NAME; / &NAME   -> 点位内末尾的实体引用（仅 strict=1 即 add-io 时识别）
+# strict=0（add-data）保持既有行为不变；strict=1 时校验名字，非法即 parseerror，由调用方拒绝输出。
+function parse_children(  n, i, arr, s, p, e, nm) {
     nchild = 0
-    split("", ctag); split("", cval)
+    nent = 0
+    split("", ctag); split("", cval); split("", corig); split("", cent)
     n = split(children_str, arr, "\n")
     for (i = 1; i <= n; i++) {
         s = arr[i]
         if (s == "") continue
-        p = index(s, "=")
-        if (p == 0) {
-            ctag[++nchild] = s
-            cval[nchild] = ""
-        } else {
-            ctag[++nchild] = substr(s, 1, p - 1)
-            cval[nchild] = substr(s, p + 1)
+        if (strict && substr(s, 1, 1) == "&") {
+            e = substr(s, 2)
+            if (substr(e, length(e), 1) == ";") e = substr(e, 1, length(e) - 1)
+            if (bad_name(e)) {
+                parseerror("非法实体名: " s "（只接受 XML Name 字符）")
+                continue
+            }
+            cent[++nent] = e
+            continue
         }
+        p = index(s, "=")
+        nm = (p == 0) ? s : substr(s, 1, p - 1)
+        if (strict && bad_name(nm)) {
+            parseerror("非法子元素标签: " nm "（只接受 XML Name 字符）")
+            continue
+        }
+        ctag[++nchild] = nm
+        cval[nchild] = corig[nchild] = (p == 0) ? "" : substr(s, p + 1)
     }
 }
 
-# 数据点位：<name type="data" attrs...> + 子元素 + </name>，逐行写入 inject[]。
-# 子元素空值渲染成对空标签(<Bd></Bd>)，与 Go add-data 的 PairedEmpty 口径一致。
-function inject_data_block(ln, ind1, nm, ex,  i) {
-    inject[ln, ++injectn[ln]] = ind1 "<" nm " type=\"data\"" ex ">"
+# 点位块渲染（add-data / add-io 共用）：<nm head> + 子元素行 + 实体引用行 + </nm>，逐行写入 inject[]。
+# 子元素空值渲染成对空标签(<Bd></Bd>)，与 Go add-data/add-io 的 PairedEmpty 口径一致；
+# 实体引用行只在 add-io(strict=1) 传入 &NAME; 时才有。
+function inject_point_block(ln, ind1, nm, head,  i) {
+    inject[ln, ++injectn[ln]] = ind1 "<" nm head ">"
     for (i = 1; i <= nchild; i++)
         inject[ln, ++injectn[ln]] = ind1 step_indent() "<" ctag[i] ">" encode(cval[i]) "</" ctag[i] ">"
+    for (i = 1; i <= nent; i++)
+        inject[ln, ++injectn[ln]] = ind1 step_indent() "&" cent[i] ";"
     inject[ln, ++injectn[ln]] = ind1 "</" nm ">"
 }
 
-function op_add_data(  id, c, ln, t, closeind, insline, nm) {
+# 把点位块插到 anchor 下（add-data / add-io 共用）；anchor 为自闭合/同行成对标签时先局部展开。
+# 返回 1=已插入，0=同名直接子节点已存在(幂等 no-op)，-1=anchor 形态不支持(已 parseerror)。
+function insert_point_block(id, nm, head, what,  c, ln, t, closeind, insline) {
+    for (c = id + 1; c <= nrec; c++) {
+        if (dep[c] <= dep[id]) break
+        if (par[c] != id) continue
+        if (tg[c] == nm) break
+    }
+    if (c <= nrec && c > id && par[c] == id && tg[c] == nm) return 0
+    if (slf[id] || st[id] == en[id]) {
+        if (!element_only(st[id], id)) {
+            parseerror("第 " st[id] " 行 <" tg[id] "> 与其它内容同行，暂不支持新增" what)
+            return -1
+        }
+        t = curline(st[id])
+        if (slf[id]) sub(/\/>[ \t\r]*$/, ">", t)
+        else sub(("</" tg[id] ">[ \t\r]*$"), "", t)
+        closeind = ind[id]
+        insline = st[id]
+        deleted[insline] = 1
+        inject[insline, ++injectn[insline]] = t
+        inject_point_block(insline, ind[id] step_indent(), nm, head)
+        inject[insline, ++injectn[insline]] = closeind "</" tg[id] ">"
+    } else {
+        ln = en[id]
+        inject_point_block(ln, child_indent(id), nm, head)
+    }
+    return 1
+}
+
+# 数据点位：<name type="data" attrs...> + 子元素 + </name>（与重构前逐字节一致）。
+function op_add_data(  id, nm, extra, r) {
     select_sel()
     if (nsel == 0) { outln("! anchor 无匹配: " sel); exit(2) }
     nm = name
     extra = attrs
     if (extra != "") extra = " " extra
+    strict = 0
     parse_children()
     for (id = 1; id <= nrec; id++) {
         if (!selmark[id]) continue
-        for (c = id + 1; c <= nrec; c++) {
-            if (dep[c] <= dep[id]) break
-            if (par[c] != id) continue
-            if (tg[c] == nm) break
-        }
-        if (c <= nrec && c > id && par[c] == id && tg[c] == nm) {
+        r = insert_point_block(id, nm, " type=\"data\"" extra, "数据点位")
+        if (r == 0) {
             outln("- 数据点位 <" nm "> 已存在于 <" tg[id] "> 下")
             continue
         }
-        if (slf[id] || st[id] == en[id]) {
-            if (!element_only(st[id], id)) {
-                parseerror("第 " st[id] " 行 <" tg[id] "> 与其它内容同行，暂不支持新增数据点位")
-                continue
-            }
-            t = curline(st[id])
-            if (slf[id]) sub(/\/>[ \t\r]*$/, ">", t)
-            else sub(("</" tg[id] ">[ \t\r]*$"), "", t)
-            closeind = ind[id]
-            insline = st[id]
-            deleted[insline] = 1
-            inject[insline, ++injectn[insline]] = t
-            inject_data_block(insline, ind[id] step_indent(), nm, extra)
-            inject[insline, ++injectn[insline]] = closeind "</" tg[id] ">"
-        } else {
-            ln = en[id]
-            inject_data_block(ln, child_indent(id), nm, extra)
-        }
+        if (r < 0) continue
         changed = 1
         outln("+ 新增数据点位 <" nm "> → <" tg[id] ">")
     }
+    finish()
+}
+
+# Bd=auto（仅 add-io；口径同 Go inferBd）：优先沿用 anchor 下已有 IO 点位的 <Bd> 文本
+# （直接子节点里首个非空），否则按腔室号推断（文件根标签末尾数字，ChN → N*100）；都推不出则留空。
+function infer_bd(id,  c, k, ch, n) {
+    for (c = id + 1; c <= nrec; c++) {
+        if (dep[c] <= dep[id]) break
+        if (par[c] != id) continue
+        for (k = c + 1; k <= nrec; k++) {
+            if (dep[k] <= dep[c]) break
+            if (par[k] != c) continue
+            if (tg[k] == "Bd" && val[k] != "") return val[k]
+        }
+    }
+    ch = tg[root_of(id)]
+    n = ""
+    while (ch ~ /[0-9]$/) {
+        n = substr(ch, length(ch), 1) n
+        ch = substr(ch, 1, length(ch) - 1)
+    }
+    if (n == "") return ""
+    return sprintf("%d", (n + 0) * 100)
+}
+
+# 按 anchor 逐个解析 Bd=auto：同一文件命中多个 anchor 时各自推断，不复用上一个 anchor 的结果。
+function resolve_auto_bd(id,  i) {
+    for (i = 1; i <= nchild; i++)
+        cval[i] = (ctag[i] == "Bd" && corig[i] == "auto") ? infer_bd(id) : corig[i]
+}
+
+# IO 点位：<name attrs...> + 子元素 + [&NAME;] + </name>；与 add-data 共用块渲染与插入，
+# 差别是不注入 type="data"、支持 Bd=auto 与尾随 &NAME; 实体引用。
+# 参数非法或编辑过程出错一律拒绝输出（退出码 2、不写盘），不把部分结果当成成功。
+function op_add_io(  id, nm, extra, r, nlogs, logs) {
+    select_sel()
+    if (nsel == 0) { outln("! anchor 无匹配: " sel); exit(2) }
+    nm = name
+    if (bad_name(nm)) { outln("! 非法点位名: " nm "（只接受 XML Name 字符）"); exit(2) }
+    if (bad_attrs(attrs)) {
+        outln("! 属性串格式不合法（应形如 name=\"value\"，值内不能有裸 < > 或换行）: " attrs)
+        exit(2)
+    }
+    strict = 1
+    parse_children()
+    if (errcount > 0) { outln("! 参数有误，不修改 " file); exit(2) }
+    extra = attrs
+    if (extra != "") extra = " " extra
+    for (id = 1; id <= nrec; id++) {
+        if (!selmark[id]) continue
+        resolve_auto_bd(id)
+        r = insert_point_block(id, nm, extra, " IO 点位")
+        if (r == 0) {
+            outln("- IO 点位 <" nm "> 已存在于 <" tg[id] "> 下")
+            continue
+        }
+        if (r < 0) continue
+        changed = 1
+        # 先攒着：只要有一个 anchor 出错就整体拒绝，不能先打印"已新增"再宣布失败。
+        logs[++nlogs] = "+ 新增 IO 点位 <" nm "> → <" tg[id] ">"
+    }
+    if (errcount > 0) { outln("! 编辑过程有 " errcount " 处错误，不输出结果"); exit(2) }
+    for (r = 1; r <= nlogs; r++) outln(logs[r])
     finish()
 }
 
@@ -989,6 +1098,7 @@ BEGIN {
 
     errcount = 0
     changed = 0
+    strict = 0
     step_ok = 0
     step_str = "    "
 
@@ -997,7 +1107,7 @@ BEGIN {
     if (file == "") { outln("! 缺少 ACU_FILE"); exit(2) }
     if (load(file) == 0) { outln("! 文件为空: " file); exit(2) }
     scan()
-    if (errcount > 0 && op ~ /^(add-method|del-method|set-method|set-class|del-class|del-node|add-node|add-data|add-entity)$/) {
+    if (errcount > 0 && op ~ /^(add-method|del-method|set-method|set-class|del-class|del-node|add-node|add-data|add-io|add-entity)$/) {
         outln("! 解析有 " errcount " 处告警，为安全起见不修改 " file)
         exit(2)
     }
@@ -1019,6 +1129,7 @@ BEGIN {
     if (op == "del-node") op_del_node()
     if (op == "add-node") op_add_node()
     if (op == "add-data") op_add_data()
+    if (op == "add-io") op_add_io()
     if (op == "add-entity") op_add_entity()
 
     outln("! 未知 op: " op)

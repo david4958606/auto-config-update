@@ -372,6 +372,179 @@ ACU_CONFIG=$CD ACU_MODE=apply acu add-node "$CD/Control/Bad.xml" '/' X X >/dev/n
 rc_is '未闭合 CDATA 时编辑 rc=2' "$?" '2'
 same '未闭合 CDATA 时拒绝写盘' "$TMP/bad.cdata.orig" "$CD/Control/Bad.xml"
 
+echo '== 16. add-io：IO 点位（不注入 type="data"、Bd=auto、尾随 &实体;）'
+IO=$TMP/io.xml
+cat >"$IO" <<'EOF'
+<Ch1>
+    <IG>
+        <OnOffDI dataType="I" accessMode="R" simulated="" alias="/IO/Ch1Exports/IG_OnOffDI">
+            <Bd>410</Bd>
+            <Ch>4101</Ch>
+            <DescriptorList>OFF:0,ON:1</DescriptorList>
+        </OnOffDI>
+    </IG>
+    <Gauge class="PhyGauge" type="instance" alias=""/>
+</Ch1>
+EOF
+IO_ATTRS='dataType="I" accessMode="RW" simulated="" alias="/IO/Ch1Exports/IG_OnOffDO"'
+ACU_MODE=apply acu add-io "$IO" 'path:Ch1/IG' OnOffDO "$IO_ATTRS" \
+    'Bd=auto' 'Ch=4901' 'Min=0' 'Max=1' 'Unit=' 'Note=a & b > c' '&SimulatedFlag_Ch1;'
+rc_is 'add-io rc=0' "$?" '0'
+grep_not '不注入 type="data"' 'type="data"' "$IO"
+grep_has '开标签按书写顺序带属性' \
+    '<OnOffDO dataType="I" accessMode="RW" simulated="" alias="/IO/Ch1Exports/IG_OnOffDO">' "$IO"
+eq 'Bd=auto 沿用同处已有点位板号' "$(grep -c '<Bd>410</Bd>' "$IO")" '2'
+grep_has '点位缩进沿用同级子节点' '^        <OnOffDO ' "$IO"
+grep_has '子元素缩进 +4' '^            <Bd>410</Bd>$' "$IO"
+grep_has '空值子元素渲染成对标签' '^            <Unit></Unit>$' "$IO"
+grep_has '子元素文本转义' '^            <Note>a &amp; b &gt; c</Note>$' "$IO"
+grep_has '实体引用行缩进 +4' '^            &SimulatedFlag_Ch1;$' "$IO"
+eq '实体引用是点位内最后一个子节点' \
+    "$(awk '/^            &SimulatedFlag_Ch1;$/{getline; print; exit}' "$IO")" '        </OnOffDO>'
+cp "$IO" "$TMP/io.after"
+ACU_MODE=apply acu add-io "$IO" 'path:Ch1/IG' OnOffDO "$IO_ATTRS" \
+    'Bd=auto' 'Ch=4901' 'Min=0' 'Max=1' 'Unit=' 'Note=a & b > c' '&SimulatedFlag_Ch1;' 2>/dev/null
+rc_is '二次 add-io rc=1' "$?" '1'
+same '二次 add-io 零字节改动' "$IO" "$TMP/io.after"
+# 判重键只有 name：同名但属性/子元素不同也视为已存在（与 Go add-io 一致）
+ACU_MODE=apply acu add-io "$IO" 'path:Ch1/IG' OnOffDO 'dataType="X"' 'Bd=1' 2>/dev/null
+rc_is '同名不同属性仍判为已存在 rc=1' "$?" '1'
+same '同名不同属性零字节改动' "$IO" "$TMP/io.after"
+
+# 自闭合 anchor 局部展开 + Bd=auto 按腔室号推断 + 实体名可省略分号
+ACU_MODE=apply acu add-io "$IO" 'path:Ch1/Gauge' GaugeAI 'dataType="D" accessMode="R"' \
+    'Bd=auto' 'Ch=' '&SimulatedFlag_Ch1'
+rc_is '自闭合 anchor add-io rc=0' "$?" '0'
+grep_has '自闭合 anchor 已展开' '^    </Gauge>$' "$IO"
+grep_has 'Bd=auto 按腔室号推断 Ch1→100' '^            <Bd>100</Bd>$' "$IO"
+grep_has '空值子元素成对标签(自闭合 anchor)' '^            <Ch></Ch>$' "$IO"
+grep_has '实体名可省略分号' '^            &SimulatedFlag_Ch1;$' "$IO"
+
+# plan 不写盘
+cp "$IO" "$TMP/io.plan"
+cp "$IO" "$TMP/io.plan.bak"
+ACU_MODE=plan acu add-io "$TMP/io.plan" 'path:Ch1/IG' PlanOnlyAI 'dataType="D"' 'Bd=auto' 'Ch=1' \
+    >/dev/null 2>&1
+rc_is 'plan 模式 rc=0（有改动）' "$?" '0'
+same 'plan 模式不改文件' "$TMP/io.plan" "$TMP/io.plan.bak"
+
+# 判重只看 anchor 的直接子节点；Bd=auto 也只看直接子节点
+DEEP=$TMP/io.deep
+cat >"$DEEP" <<'EOF'
+<Ch1>
+    <IG>
+        <Sub>
+            <DeepAI dataType="D">
+                <Bd>1</Bd>
+            </DeepAI>
+        </Sub>
+    </IG>
+</Ch1>
+EOF
+ACU_MODE=apply acu add-io "$DEEP" 'path:Ch1/IG' DeepAI 'dataType="D"' 'Bd=auto' 'Ch=1'
+rc_is '深层同名不算已存在 rc=0' "$?" '0'
+eq '深层同名点位已新增到 anchor 下' "$(grep -c '<DeepAI dataType="D">' "$DEEP")" '2'
+grep_has 'Bd=auto 只看直接子节点（推不出按腔室号）' '<Bd>100</Bd>' "$DEEP"
+
+# 多个 anchor 各自沿用本处板号，互不复用
+MULTI=$TMP/io.multi
+cat >"$MULTI" <<'EOF'
+<Ch2>
+    <G1 class="Gauge">
+        <P1>
+            <Bd>410</Bd>
+        </P1>
+    </G1>
+    <G2 class="Gauge">
+        <P2>
+            <Bd>420</Bd>
+        </P2>
+    </G2>
+</Ch2>
+EOF
+ACU_MODE=apply acu add-io "$MULTI" '@Gauge' NewAI 'dataType="D"' 'Bd=auto' 'Ch=1'
+rc_is '多 anchor add-io rc=0' "$?" '0'
+eq '多 anchor 各自沿用本处板号(410)' "$(grep -c '<Bd>410</Bd>' "$MULTI")" '2'
+eq '多 anchor 各自沿用本处板号(420)' "$(grep -c '<Bd>420</Bd>' "$MULTI")" '2'
+cp "$MULTI" "$TMP/io.multi.after"
+ACU_MODE=apply acu add-io "$MULTI" '@Gauge' NewAI 'dataType="D"' 'Bd=auto' 'Ch=1' 2>/dev/null
+rc_is '多 anchor 二次 rc=1' "$?" '1'
+same '多 anchor 二次零字节改动' "$MULTI" "$TMP/io.multi.after"
+
+# 不支持的输入一律 rc=2 且不写盘
+cp "$IO" "$TMP/io.err"
+ACU_MODE=apply acu add-io "$TMP/io.err" 'path:Ch1/IG' 'Bad Name' 'dataType="D"' >/dev/null 2>&1
+rc_is '非法点位名 rc=2' "$?" '2'
+ACU_MODE=apply acu add-io "$TMP/io.err" 'path:Ch1/IG' OkAI 'dataType="D"' 'Bad Tag=1' >/dev/null 2>&1
+rc_is '非法子元素标签 rc=2' "$?" '2'
+ACU_MODE=apply acu add-io "$TMP/io.err" 'path:Ch1/IG' OkAI 'dataType="D"' '&bad name;' >/dev/null 2>&1
+rc_is '非法实体名 rc=2' "$?" '2'
+ACU_MODE=apply acu add-io "$TMP/io.err" 'path:Ch1/IG' OkAI 'alias="a>b"' >/dev/null 2>&1
+rc_is '属性值含裸 > rc=2' "$?" '2'
+ACU_MODE=apply acu add-io "$TMP/io.err" 'path:Ch1/IG' OkAI 'alias="a' >/dev/null 2>&1
+rc_is '属性引号不配对 rc=2' "$?" '2'
+ACU_MODE=apply acu add-io "$TMP/io.err" 'path:Ch1/IG' OkAI '&SimulatedFlag_Ch1;' >/dev/null 2>&1
+rc_is '实体误放 ATTRS 位 rc=2' "$?" '2'
+ACU_MODE=apply acu add-io "$TMP/io.err" 'path:Ch1/Nope' OkAI 'dataType="D"' >/dev/null 2>&1
+rc_is 'anchor 无匹配 rc=2' "$?" '2'
+same '出错用例一律不写盘' "$TMP/io.err" "$IO"
+
+# 多个命中里有一个形态不支持 → 整体拒绝，不留部分结果
+PART=$TMP/io.partial
+cat >"$PART" <<'EOF'
+<Ch3>
+    <A/><X class="G"/>
+    <Y class="G"/>
+</Ch3>
+EOF
+cp "$PART" "$TMP/io.partial.bak"
+ACU_MODE=apply acu add-io "$PART" '@G' NewAI 'dataType="D"' 'Bd=auto' 'Ch=1' >/dev/null 2>&1
+rc_is '多命中中一个形态不支持 rc=2' "$?" '2'
+same '部分出错时整体拒绝写盘' "$PART" "$TMP/io.partial.bak"
+
+# CRLF 保真
+IOCRLF=$TMP/io.crlf
+printf '<Ch1>\r\n    <IG/>\r\n</Ch1>\r\n' >"$IOCRLF"
+ACU_MODE=apply acu add-io "$IOCRLF" 'path:Ch1/IG' CrlfAI 'dataType="D"' 'Bd=auto' 'Ch=1' \
+    '&SimulatedFlag_Ch1;'
+rc_is 'CRLF 配置 add-io rc=0' "$?" '0'
+eq 'CRLF 文件没有混入 LF 行' "$(awk '$0 !~ /\r$/' "$IOCRLF" | wc -l | tr -d ' ')" '0'
+grep_has '新子元素行以 CRLF 结尾' $'<Bd>100</Bd>\r' "$IOCRLF"
+grep_has '实体行以 CRLF 结尾' $'&SimulatedFlag_Ch1;\r' "$IOCRLF"
+
+# 末行无换行的文件，写回后也不能凭空补换行
+IONOEOL=$TMP/io.noeol
+printf '<Ch1>\n    <IG/>\n</Ch1>' >"$IONOEOL"
+ACU_MODE=apply acu add-io "$IONOEOL" 'path:Ch1/IG' NoEolAI 'dataType="D"' 'Bd=auto' 'Ch=1' \
+    >/dev/null 2>&1
+rc_is '末行无换行文件可编辑' "$?" '0'
+[ -n "$(tail -c 1 -- "$IONOEOL")" ] && ok '末行仍无换行符' || bad '末行被补了换行符'
+grep_has '末行无换行文件内容正确' '<NoEolAI dataType="D">' "$IONOEOL"
+
+echo '== 17. add-data 回归（共用块渲染重构后行为不变）'
+DATA=$TMP/io.data
+cat >"$DATA" <<'EOF'
+<Ch1>
+    <IG>
+        <P1>
+            <Bd>410</Bd>
+        </P1>
+    </IG>
+</Ch1>
+EOF
+ACU_MODE=apply acu add-data "$DATA" 'path:Ch1/IG' DemoB4AI 'dataType="D" accessMode="R"' \
+    'Bd=auto' 'Ch=' 'Accuracy=0.01'
+rc_is 'add-data rc=0' "$?" '0'
+grep_has 'add-data 仍注入 type="data"' '<DemoB4AI type="data" dataType="D" accessMode="R">' "$DATA"
+grep_has 'add-data 的 Bd=auto 保持字面量（未启用推断）' '<Bd>auto</Bd>' "$DATA"
+grep_has 'add-data 空值子元素成对标签' '<Ch></Ch>' "$DATA"
+grep_has 'add-data 有值子元素' '<Accuracy>0.01</Accuracy>' "$DATA"
+cp "$DATA" "$TMP/io.data.after"
+ACU_MODE=apply acu add-data "$DATA" 'path:Ch1/IG' DemoB4AI 'dataType="D" accessMode="R"' \
+    'Bd=auto' 'Ch=' 'Accuracy=0.01' 2>/dev/null
+rc_is '二次 add-data rc=1' "$?" '1'
+same '二次 add-data 零字节改动' "$DATA" "$TMP/io.data.after"
+
 echo
 printf '通过 %d 项，失败 %d 项\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
