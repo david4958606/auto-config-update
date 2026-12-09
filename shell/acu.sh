@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # acu.sh —— 只用 bash/awk/grep/sed 的设备 XML 配置补丁函数库
-# VERSION = 0.2.0
+# VERSION = 0.3.0
 #
 # 用法：
 #   source shell/acu.sh
@@ -33,6 +33,13 @@
 #                                                      尾随 &ENTITY; 渲染成点位内最后一个子节点；幂等，按 tag）
 #   acu add-entity FILE SELECTOR ENTITY           追加 &ENTITY; 实体引用（幂等，按实体名）
 #   acu del-node   FILE SELECTOR                  删除节点（含子树）
+#   acu add-setup  FILE [SELECTOR] PARAM [VALUE] [key=value...] [before=NAME|after=NAME]
+#                                                      成对追加 <Param>/<Value>（幂等，按 param 名判重）
+#   acu remove-setup FILE [SELECTOR] PARAM            成对删除 <Param>/<Value>（幂等）
+#
+# 校验：
+#   acu check-setup FILE                        Setup 的 Param/Value 按下标一一同名（0=通过 1=有问题 2=出错）
+#   acu check-setup-config                      批量校验 $ACU_CONFIG/Setup/*.xml
 #
 # SELECTOR 写法：
 #   "" / "." / "/"        文件根元素
@@ -55,6 +62,7 @@ _ACU_INDEX_READY=
 _acu_init_vars() {
     _ACU_SEL= _ACU_NAME= _ACU_VALUE= _ACU_OLD=
     _ACU_CLASS= _ACU_TAG= _ACU_ATTRS= _ACU_CHILDREN= _ACU_ENTITY= _ACU_COMMENT=
+    _ACU_SETUP_ATTRS= _ACU_BEFORE= _ACU_AFTER=
 }
 
 _acu_usage() {
@@ -84,6 +92,12 @@ _acu_usage() {
   add-io     <FILE> <SELECTOR> <NAME> [ATTRS] [TAG=VALUE...] [&ENTITY;...]
   add-entity <FILE> <SELECTOR> <ENTITY>   追加 &ENTITY; 实体引用
   del-node   <FILE> <SELECTOR>
+  add-setup  <FILE> [SELECTOR] <PARAM> [VALUE] [key=value...] [before=NAME|after=NAME]
+  remove-setup <FILE> [SELECTOR] <PARAM>
+
+校验:
+  check-setup <FILE>                     Setup 的 Param/Value 按下标一致（0=通过 1=有问题 2=出错）
+  check-setup-config                     批量校验 $ACU_CONFIG/Setup/*.xml
 
 环境变量: ACU_CONFIG(默认 config) ACU_MODE(plan|apply) ACU_DIFF=1(plan 时打印 diff)
 EOF
@@ -227,6 +241,7 @@ _acu_edit() {
     ACU_OLD="$_ACU_OLD" ACU_CLASS="$_ACU_CLASS" ACU_TAG="$_ACU_TAG" \
     ACU_ATTRS="$_ACU_ATTRS" ACU_CHILDREN="$_ACU_CHILDREN" ACU_ENTITY="$_ACU_ENTITY" \
     ACU_COMMENT="$_ACU_COMMENT" \
+    ACU_SETUP_ATTRS="$_ACU_SETUP_ATTRS" ACU_BEFORE="$_ACU_BEFORE" ACU_AFTER="$_ACU_AFTER" \
     ACU_NOEOL="$noeol" \
         awk -f "$ACU_AWK" > "$tmp"
     rc=$?
@@ -361,6 +376,77 @@ acu_add_entity() {
     _acu_edit add-entity "$file"
 }
 
+# ---------------- Setup：Param/Value 成对原语与校验 ----------------
+
+# 新增 Setup 参数对：anchor（缺省=文件根）下追加 <Param name=.../>，其首个 <Option> 里追加
+# <Value paramName=...>VALUE</Value>。两侧各自按 name / paramName 判重，只补缺失的一侧（幂等）。
+#   acu add-setup FILE [SELECTOR] PARAM [VALUE] [key=value...] [before=NAME|after=NAME]
+# key=value 是 <Param> 的属性，书写顺序任意：规范键（dataObject/type/min/max/maxLength/
+# descriptorList/units/accuracy/default）自动按设备 Setup 的规范顺序输出，其余按书写顺序追加；
+# VALUE 省略或空串 → <Value paramName="X"></Value>；before/after 按基准参数名同步定位两侧
+# （before 优先，基准找不到时退化为末尾并 ! 告警）；anchor 下有多个 <Option> 时整体拒绝。
+acu_add_setup() {
+    local file=$1 sel=${2:-} param=${3:-} value=${4:-}
+    [ -n "$file" ] && [ -n "$param" ] ||
+        { echo '! 用法: add-setup FILE [SELECTOR] PARAM [VALUE] [key=value...] [before=NAME|after=NAME]' >&2; return 2; }
+    _acu_init_vars
+    _ACU_SEL=$sel _ACU_NAME=$param _ACU_VALUE=$value
+    if [ $# -gt 4 ]; then
+        shift 4
+        local -a rest=()
+        local a
+        for a in "$@"; do
+            case $a in
+                before=*) _ACU_BEFORE=${a#before=} ;;
+                after=*)  _ACU_AFTER=${a#after=} ;;
+                *)        rest+=("$a") ;;
+            esac
+        done
+        if [ ${#rest[@]} -gt 0 ]; then
+            _ACU_SETUP_ATTRS=$(printf '%s\n' "${rest[@]}")
+        fi
+    fi
+    _acu_edit add-setup "$file"
+}
+
+# 删除 Setup 参数对：anchor 下所有 <Param name=X>，与其首个 <Option> 下所有 <Value paramName=X>。
+# 两侧各自独立匹配（有几处删几处）；都不存在 → no-op（幂等）。
+acu_remove_setup() {
+    local file=$1 sel=${2:-} param=${3:-}
+    [ -n "$file" ] && [ -n "$param" ] ||
+        { echo '! 用法: remove-setup FILE [SELECTOR] PARAM' >&2; return 2; }
+    _acu_init_vars
+    _ACU_SEL=$sel _ACU_NAME=$param
+    _acu_edit remove-setup "$file"
+}
+
+# Setup 一致性校验：<Param name> 与 <Option>/<Value paramName> 按下标一一同名。
+# 退出码：0=通过 1=发现问题 2=出错（文件不存在 / 解析告警）。
+_acu_check_setup() {
+    local file=$1
+    [ -n "$file" ] && [ -f "$file" ] || { echo "! 文件不存在: $file" >&2; return 2; }
+    ACU_OP=check-setup ACU_FILE="$file" awk -f "$ACU_AWK"
+}
+
+# 批量校验 $ACU_CONFIG/Setup/*.xml（目录不存在=通过；口径同 Go setupcheck.CheckDir）。
+_acu_check_setup_config() {
+    local dir=$ACU_CONFIG/Setup f n=0 bad=0
+    if [ ! -d "$dir" ]; then
+        printf '未找到 %s，跳过 Setup 校验\n' "$dir"
+        return 0
+    fi
+    for f in "$dir"/*.xml; do
+        [ -f "$f" ] || continue
+        case $f in *~) continue ;; esac
+        n=$((n + 1))
+        if ! ACU_OP=check-setup ACU_FILE="$f" awk -f "$ACU_AWK"; then
+            bad=$((bad + 1))
+        fi
+    done
+    printf '共检查 %d 个 Setup 文件，%d 个有问题\n' "$n" "$bad"
+    [ "$bad" -eq 0 ]
+}
+
 # ---------------- 命令分发 ----------------
 
 acu() {
@@ -389,6 +475,10 @@ acu() {
         add-io)        acu_add_io "$@" ;;
         add-entity)    acu_add_entity "$@" ;;
         del-node)      acu_del_node "$@" ;;
+        add-setup)     acu_add_setup "$@" ;;
+        remove-setup)  acu_remove_setup "$@" ;;
+        check-setup)   _acu_check_setup "$@" ;;
+        check-setup-config) _acu_check_setup_config ;;
         ''|-h|--help|help) _acu_usage ;;
         *) echo "! 未知命令: $cmd" >&2; _acu_usage >&2; return 2 ;;
     esac

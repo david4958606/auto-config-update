@@ -113,6 +113,8 @@ acu add-io     "$IOF" 'path:Ch1/IG' OnOffDO \
 - **plan/apply**：`ACU_MODE=plan` 只打印 `+`/`-`/`!` 日志不写盘；`apply` 才落盘（原子替换，保留权限位）。
 - **退出码**：`0`=有改动，`1`=已是目标/无改动，`2`=出错（找不到文件、anchor 无匹配、解析告警）。
 - **幂等**：重复执行零字节改动，可安全重跑。
+- **编辑期出错即拒绝提交**：编辑过程中任何 `!`（目标元素与其它内容同行、闭标签不独占一行、插入点越界等）
+  都会让本次编辑以 `rc=2` 结束且**不输出 / 不写盘**，不会把部分结果当成成功。
 - **外科式**：只改目标行/插入目标行；其余字节（缩进、行尾、实体引用、属性顺序）原样保留。
   方法/节点插入的缩进从同级子节点推断，文件是 CRLF 就写 CRLF，原文件末行没有换行符也保持不加。
 - **删除口径**（与 Go `remove-method` 一致）：`del-method` 按「名字 + 值」全等删除；`VALUE` 省略时
@@ -131,6 +133,54 @@ acu add-io     "$IOF" 'path:Ch1/IG' OnOffDO \
   实体须已在 master 中声明。注释/CDATA 内的同名引用不算「已有」。
 - **链式可见**：每次调用都重新读盘，所以 `add-node` 之后再 `add-method` / `add-entity` 能看到刚建的节点
   （自闭合节点会被就地展开为成对标签），这正是用 shell 脚本写补丁的好处。
+
+## Setup：Param/Value 成对原语与一致性校验
+
+Setup 文件的参数分两处写：根元素下的 `<Param name=... />` 声明，与 `<Option>` 里对应的
+`<Value paramName=...>取值</Value>`。设备按**数组下标**读取这两条并行序列，必须数量一致、逐项同名同序——
+`add-setup` / `remove-setup` 就是为此存在的成对原语，`check-setup` 是配套闸门。
+
+```bash
+# 成对追加：Param 落在 Param 序列末尾（首个 <Option> 之前），Value 落在该 <Option> 末尾
+acu add-setup "$SETUP" '' SourceDCCurrentMax 70 \
+    'dataObject=/SETUP/Control/Ch1/Source/SourceDC/CurrentOutputMaxPercent' \
+    'type=D' 'min=0' 'max=100' 'units=%' 'accuracy=0.1' 'default=70'
+
+# 插到既有参数之前 / 之后（两侧按同一个基准参数名同步定位，before 优先）
+acu add-setup "$SETUP" '' NewParam 1 'type=I' 'before=MagnetRotateSpeed'
+acu add-setup "$SETUP" '' NewParam 1 'type=I' 'after=MagnetRotateSpeed'
+
+# 成对删除（两侧各自独立匹配，有几处删几处）
+acu remove-setup "$SETUP" '' SourceDCCurrentMax
+
+# 一致性校验：0=通过 1=发现问题 2=出错
+acu check-setup "$SETUP"
+acu check-setup-config          # 批量校验 $ACU_CONFIG/Setup/*.xml
+```
+
+`add-setup` 的参数约定：
+
+- `PARAM`：`<Param name>` 与 `<Value paramName>`，同时是判重键（必填，只接受 XML Name 字符）。
+- `VALUE`：`<Value>` 的文本；省略或空串 → 成对空标签 `<Value paramName="X"></Value>`。
+- `key=value`：`<Param>` 的属性，**书写顺序任意**——规范键（`dataObject` / `type` / `min` / `max` /
+  `maxLength` / `descriptorList` / `units` / `accuracy` / `default`）自动按设备 Setup 的规范顺序输出，
+  其余按键的书写顺序追加；同名规范键以最后一个为准；属性值做 XML 转义（`&` `<` `>` `"`）。
+  不接受 `name`（由 `PARAM` 决定）。
+- `before=NAME` / `after=NAME`：定位基准是**参数名**（不是选择器），同时作用于两侧；基准在某侧找不到时
+  退化为序列末尾并以 `!` 告警。
+- `SELECTOR` 省略或传 `''` = 文件根元素；**必须恰好命中 1 个 anchor**，命中多个即 `rc=2` 拒绝。
+
+行为约定：
+
+- **两侧各自判重、只补缺失的一侧**：Param 已存在但 Value 缺失 → 只加 Value（反之亦然）；二次执行零字节改动。
+- **找不到 `<Option>`**：只追加 `<Param>` 并以 `!` 告警（与 Go 一致）。
+- **anchor 下有多个 `<Option>`**：整体拒绝（`rc=2`）。Go 只改首个 `<Option>`，会让 Param/Value 按下标错位并被
+  它自己的 `setupcheck` 拦下；shell 直接拒绝更安全。
+- **校验口径**与 Go `internal/setupcheck` 完全一致：`count` / `orphan-param` / `orphan-value` /
+  `duplicate-param` / `duplicate-value` / `index` / `attr-name` / `attr-missing`，全部按 error 计，
+  输出 `<文件>: [<kind>] <描述>`。
+- **shell 没有 apply 期自检闸门**：Go 的 `apply` 会在写盘后跑 `setupcheck` 并以非零退出码拦截；shell 需要调用方
+  在 apply 之后显式执行 `acu check-setup-config`（建议写进现场脚本的收尾步骤）。
 
 ## 选择器（SELECTOR）
 
@@ -254,6 +304,10 @@ plan 下互锁在片段副本上按 apply 模拟（新增节点对后续方法�
   单行成对标签、自闭合标签都按原样处理。CDATA 段与 Go 的 `xmldoc` 口径一致：按 `]]>` 精确结束，
   段内节点不建树、不参与 class 统计，master 正文里被 CDATA 包住的 `&Ctrl_...;` 引用也不算。
 - 编辑时先做判重（同名方法、同 tag 节点、同 class 值），已是目标即 `-` no-op。
+- 元素表额外保存每个元素的**原始属性串**，供 Setup 原语按 `name` / `paramName` 判重，以及校验器识别
+  身份属性名大小写写错（`paramname` / `Name`）与属性缺失。
+- 处理指令 `<?...?>` 与 `<!DOCTYPE ... [ ... ]>`（可跨行，按引号与方括号深度定位结束）整段跳过、不建树，
+  未闭合会明确报错——现场 Setup 文件常带 XML 声明与 DOCTYPE，此前会被判成“开标签跨行”而拒绝一切编辑。
 - 解析阶段发现异常（开标签跨行、闭标签不匹配、文件结束未闭合、CDATA 未闭合）会打印 `!` 并**拒绝写盘**。
 - `acu check-config` 可批量校验全部 Control/Interlock 片段的可解析性（本仓库现场夹具：28 个片段 0 告警，约 0.3 s）。
 
@@ -263,8 +317,8 @@ plan 下互锁在片段副本上按 apply 模拟（新增节点对后续方法�
    如果以后出现跨行开标签，会明确报错而不是误改。`<![CDATA[...]]>` 段例外：可跨行，按注释整段
    跳过（只读容错；本库不生成 CDATA，`wrap` 原语尚未实现）。
 2. 属性值里不能有裸 `>`（现场表达式都写成 `&gt;`）。
-3. 目前只覆盖 `method` / `class` / 普通节点 / 数据点位 / IO 点位 / 实体引用的增删改与定位；尚未实现
-   `set-text`（通用文本）、`add-setup`、`add-recipe`、`wrap` 等更复杂原语（可按同样方式继续加）。
+3. 目前覆盖 `method` / `class` / 普通节点 / 数据点位 / IO 点位 / 实体引用 / Setup 参数对的增删改与定位；
+   尚未实现 `set-text`（通用文本）、`add-recipe`、`wrap`、`uncomment`、`add-xml` 等更复杂原语（可按同样方式继续加）。
    `add-io` 总是追加到 anchor 末尾，没有 Go 的 `before`/`after` 相对定位，也不解析 `include-entity` 的 glob。
 4. 编辑执行就地读改写；不提供事务回滚，建议在配置副本上先 plan、再用版本控制/备份兜底。
 5. 依赖 bash ≥ 4.1、POSIX awk（本仓库夹具用 gawk 5.3 验证；脚本未用 gawk 扩展，CentOS 6 的
@@ -284,9 +338,16 @@ Go 工具（`auto-config-update`）仍可作为**验证 oracle**。已用本仓�
 | 新建数据点位（type="data" + 子元素） | `add-data` | `acu add-data` |
 | 新建 IO 点位（attrs + 子元素 + 实体） | `add-io` | `acu add-io`（未做逐字节对照，见下） |
 | 改方法值 | `set-text` | `acu set-method` |
+| Setup 成对追加（含 before/after、只补缺失一侧、无 Option 告警） | `add-setup` | `acu add-setup` |
+| Setup 成对删除 | `remove-setup` | `acu remove-setup` |
+| Setup 一致性校验 | `check`（`setupcheck`） | `acu check-setup` / `acu check-setup-config` |
 
 其中 `add-io` 按 Go 的同一语义实现（判重键、子元素顺序、空值成对标签、`Bd=auto` 推断、实体引用位置），
 但仓库不含现场 `config/`，**尚未做与 Go `apply` 的逐字节差分对照**，只有本库自测覆盖；`add-data` 的
 `Bd=auto`/实体条目与 Go 的差异见上文行为约定。
+
+`add-setup` / `remove-setup` / `check-setup` 已用 13 个临时夹具场景与 Go `apply` 做过逐字节差分（基础追加、
+`before`、`after`、只缺 Param、只缺 Value、无 `<Option>`、空 value、attrs 覆盖与规范外属性顺序、文本/属性转义、
+基准缺失退化、带 XML 声明与 DOCTYPE、CRLF），全部一致；校验器输出与 Go `check` 在 7 个夹具上逐条一致。
 
 库本身不读取 YAML、不调用 Go 二进制。

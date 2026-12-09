@@ -545,6 +545,421 @@ ACU_MODE=apply acu add-data "$DATA" 'path:Ch1/IG' DemoB4AI 'dataType="D" accessM
 rc_is '二次 add-data rc=1' "$?" '1'
 same '二次 add-data 零字节改动' "$DATA" "$TMP/io.data.after"
 
+echo '== 18. 编辑期错误闸门：部分出错不写盘'
+GATE=$TMP/gate.xml
+cat >"$GATE" <<'EOF'
+<R>
+    <A/><B class="X"/>
+</R>
+EOF
+cp "$GATE" "$TMP/gate.bak"
+ACU_MODE=apply acu del-node "$GATE" 'path:R/A' >/dev/null 2>&1
+rc_is '同行节点删除被拒绝 rc=2' "$?" '2'
+same '编辑期出错不写盘' "$GATE" "$TMP/gate.bak"
+
+echo '== 19. check-setup：Param/Value 按下标一一同名'
+SETUP=$TMP/setup.xml
+cat >"$SETUP" <<'EOF'
+<Ch1Setup comments="config parameters for Ch1 Chamber">
+  <Param name="MagnetRotateSpeed" dataObject="/SETUP/Control/Ch1/Source/MagnetRotateSpeed" type="I" min="0" max="100" descriptorList="" units="r/min" default="60"/>
+  <Option index="1">
+    <Value paramName="MagnetRotateSpeed">60</Value>
+  </Option>
+</Ch1Setup>
+EOF
+acu check-setup "$SETUP" >"$TMP/setup.ok" 2>&1
+rc_is '一致文件 check-setup rc=0' "$?" '0'
+eq '一致文件无问题输出' "$(cat "$TMP/setup.ok")" ''
+
+# 数量不一致：有声明无取值 / 有取值无声明
+CN=$TMP/setup.count
+cat >"$CN" <<'EOF'
+<Ch1Setup>
+  <Param name="A" type="I"/>
+  <Option index="1">
+    <Value paramName="A">1</Value>
+    <Value paramName="Extra">1</Value>
+  </Option>
+</Ch1Setup>
+EOF
+acu check-setup "$CN" >"$TMP/setup.count.out" 2>&1
+rc_is '数量不一致 rc=1' "$?" '1'
+grep_has '报 count' '\[count\] Param(1) 与 Value(2) 数量不一致' "$TMP/setup.count.out"
+grep_has '报 orphan-value' '\[orphan-value\] Value paramName=Extra 没有对应的 Param' "$TMP/setup.count.out"
+
+# 名字笔误：两条序列各自成对不上
+TYPO=$TMP/setup.typo
+cat >"$TYPO" <<'EOF'
+<Ch1Setup>
+  <Param name="AlONGasFlowPieceCompens" type="D"/>
+  <Option index="1">
+    <Value paramName="AlOGasFlowPieceCompens">1</Value>
+  </Option>
+</Ch1Setup>
+EOF
+acu check-setup "$TYPO" >"$TMP/setup.typo.out" 2>&1
+rc_is '名字笔误 rc=1' "$?" '1'
+grep_has '报 orphan-param' '\[orphan-param\] Param name=AlONGasFlowPieceCompens 没有对应的 Value' "$TMP/setup.typo.out"
+grep_has '报 orphan-value' '\[orphan-value\] Value paramName=AlOGasFlowPieceCompens 没有对应的 Param' "$TMP/setup.typo.out"
+
+# 集合一致但顺序不同：设备按下标读取，同样是错
+ORD=$TMP/setup.order
+cat >"$ORD" <<'EOF'
+<Ch1Setup>
+  <Param name="A" type="I"/>
+  <Param name="B" type="I"/>
+  <Option index="1">
+    <Value paramName="B">2</Value>
+    <Value paramName="A">1</Value>
+  </Option>
+</Ch1Setup>
+EOF
+acu check-setup "$ORD" >"$TMP/setup.order.out" 2>&1
+rc_is '顺序不同 rc=1' "$?" '1'
+grep_has '报 index' '\[index\] 第 0 项 Param=A 与 Value=B 不同名' "$TMP/setup.order.out"
+grep_not '顺序不同不报 count' '\[count\]' "$TMP/setup.order.out"
+grep_not '顺序不同不报 orphan' '\[orphan' "$TMP/setup.order.out"
+
+# 重复
+DUP=$TMP/setup.dup
+cat >"$DUP" <<'EOF'
+<Ch1Setup>
+  <Param name="A" type="I"/>
+  <Param name="A" type="I"/>
+  <Option index="1">
+    <Value paramName="A">1</Value>
+    <Value paramName="A">1</Value>
+  </Option>
+</Ch1Setup>
+EOF
+acu check-setup "$DUP" >"$TMP/setup.dup.out" 2>&1
+rc_is '重复 rc=1' "$?" '1'
+grep_has '报 duplicate-param' '\[duplicate-param\] Param name=A 重复 2 次' "$TMP/setup.dup.out"
+grep_has '报 duplicate-value' '\[duplicate-value\] Value paramName=A 重复 2 次' "$TMP/setup.dup.out"
+
+# 身份属性名大小写写错 / 属性缺失
+ATTR=$TMP/setup.attr
+cat >"$ATTR" <<'EOF'
+<Ch1Setup>
+  <Param Name="A" type="I"/>
+  <Option index="1">
+    <Value paramname="A">1</Value>
+    <Value>2</Value>
+  </Option>
+</Ch1Setup>
+EOF
+acu check-setup "$ATTR" >"$TMP/setup.attr.out" 2>&1
+rc_is '属性名缺陷 rc=1' "$?" '1'
+grep_has '报 Param attr-name' '\[attr-name\] Param 的属性名写成 Name（应为 name）：参数名 A' "$TMP/setup.attr.out"
+grep_has '报 Value attr-name' '\[attr-name\] Value 的属性名写成 paramname（应为 paramName）：参数名 A' "$TMP/setup.attr.out"
+grep_has '报 attr-missing' '\[attr-missing\] Value 缺少 paramName 属性' "$TMP/setup.attr.out"
+
+# 坏文件 → 出错而不是通过
+printf '<Ch1Setup>\n  <Param name="A"/>\n' >"$TMP/setup.bad"
+acu check-setup "$TMP/setup.bad" >/dev/null 2>&1
+rc_is '未闭合文件 check-setup rc=2' "$?" '2'
+acu check-setup "$TMP/nope.xml" >/dev/null 2>&1
+rc_is '文件不存在 rc=2' "$?" '2'
+
+# 批量校验
+SCFG=$TMP/setupcfg
+mkdir -p "$SCFG/Setup"
+cp "$SETUP" "$SCFG/Setup/Setup_Ch1.xml"
+cp "$TYPO" "$SCFG/Setup/Setup_Ch2.xml"
+cp "$SETUP" "$SCFG/Setup/Setup_Ch3.xml~"
+ACU_CONFIG=$SCFG acu check-setup-config >"$TMP/setupcfg.out" 2>&1
+rc_is '批量校验发现 1 个坏文件 rc=1' "$?" '1'
+grep_has '批量校验统计' '共检查 2 个 Setup 文件，1 个有问题' "$TMP/setupcfg.out"
+grep_not '备份文件不参与校验' 'Setup_Ch3' "$TMP/setupcfg.out"
+ACU_CONFIG=$TMP/no-setup-dir acu check-setup-config >/dev/null 2>&1
+rc_is '无 Setup 目录视为通过' "$?" '0'
+
+echo '== 20. add-setup：Param/Value 成对追加'
+AS=$TMP/addsetup.xml
+cp "$SETUP" "$AS"
+ACU_MODE=apply acu add-setup "$AS" '' SourceDCCurrentMax 70 \
+    'dataObject=/SETUP/Control/Ch1/Source/SourceDC/CurrentOutputMaxPercent' \
+    'type=D' 'min=0' 'max=100' 'units=%' 'accuracy=0.1' 'default=70'
+rc_is 'add-setup rc=0' "$?" '0'
+grep_has 'Param 按规范顺序落在 Param 序列末尾' \
+    '  <Param name="SourceDCCurrentMax" dataObject="/SETUP/Control/Ch1/Source/SourceDC/CurrentOutputMaxPercent" type="D" min="0" max="100" units="%" accuracy="0.1" default="70"/>' "$AS"
+grep_has 'Value 落在 Option 末尾' '    <Value paramName="SourceDCCurrentMax">70</Value>' "$AS"
+eq 'Param 在 Option 之前' "$(grep -n 'SourceDCCurrentMax' "$AS" | head -1 | cut -d: -f1)" '3'
+eq 'Value 在 </Option> 之前' "$(grep -n '<Value paramName="SourceDCCurrentMax">' "$AS" | cut -d: -f1)" '6'
+acu check-setup "$AS" >/dev/null 2>&1
+rc_is 'add-setup 后 check-setup 通过' "$?" '0'
+cp "$AS" "$TMP/addsetup.after"
+ACU_MODE=apply acu add-setup "$AS" '' SourceDCCurrentMax 70 \
+    'dataObject=/SETUP/Control/Ch1/Source/SourceDC/CurrentOutputMaxPercent' \
+    'type=D' 'min=0' 'max=100' 'units=%' 'accuracy=0.1' 'default=70' 2>/dev/null
+rc_is '二次 add-setup rc=1（无改动）' "$?" '1'
+same '二次 add-setup 零字节改动' "$AS" "$TMP/addsetup.after"
+
+# plan 不写盘
+cp "$AS" "$TMP/addsetup.plan"
+cp "$AS" "$TMP/addsetup.plan.bak"
+ACU_MODE=plan acu add-setup "$TMP/addsetup.plan" '' PlanOnly 1 'type=I' >/dev/null 2>&1
+rc_is 'plan 模式 rc=0（有改动）' "$?" '0'
+same 'plan 不写盘' "$TMP/addsetup.plan" "$TMP/addsetup.plan.bak"
+
+# 只补缺失的一侧
+ONLYP=$TMP/setup.onlyparam
+cat >"$ONLYP" <<'EOF'
+<Ch1Setup>
+  <Param name="A" type="I"/>
+  <Option index="1">
+    <Value paramName="A">1</Value>
+    <Value paramName="B">2</Value>
+  </Option>
+</Ch1Setup>
+EOF
+ACU_MODE=apply acu add-setup "$ONLYP" '' B 2 'type=I' 2>"$TMP/onlyp.log"
+rc_is '只缺 Param rc=0' "$?" '0'
+grep_has '日志只报 Param' '（Param）' "$TMP/onlyp.log"
+eq '只新增 1 个 Param' "$(grep -c '<Param name="B"' "$ONLYP")" '1'
+eq 'Value 未重复新增' "$(grep -c '<Value paramName="B">' "$ONLYP")" '1'
+
+ONLYV=$TMP/setup.onlyvalue
+cat >"$ONLYV" <<'EOF'
+<Ch1Setup>
+  <Param name="A" type="I"/>
+  <Param name="B" type="I"/>
+  <Option index="1">
+    <Value paramName="A">1</Value>
+  </Option>
+</Ch1Setup>
+EOF
+ACU_MODE=apply acu add-setup "$ONLYV" '' B 2 'type=I' 2>"$TMP/onlyv.log"
+rc_is '只缺 Value rc=0' "$?" '0'
+grep_has '日志只报 Value' '（Value）' "$TMP/onlyv.log"
+eq 'Param 未重复新增' "$(grep -c '<Param name="B"' "$ONLYV")" '1'
+acu check-setup "$ONLYV" >/dev/null 2>&1
+rc_is '补齐后 check-setup 通过' "$?" '0'
+
+# 找不到 <Option>：只加 Param 并告警
+NOOPT=$TMP/setup.noopt
+cat >"$NOOPT" <<'EOF'
+<Ch1Setup>
+  <Param name="A" type="I"/>
+</Ch1Setup>
+EOF
+ACU_MODE=apply acu add-setup "$NOOPT" '' B 2 'type=I' 2>"$TMP/noopt.log"
+rc_is '无 Option rc=0' "$?" '0'
+grep_has '无 Option 告警' '! 未找到 <Option>，未加取值' "$TMP/noopt.log"
+grep_not '未加 Value' '<Value' "$NOOPT"
+
+# before / after / before 优先 / 基准缺失退化
+REL=$TMP/setup.rel
+cat >"$REL" <<'EOF'
+<Ch1Setup>
+  <Param name="A" type="I"/>
+  <Param name="C" type="I"/>
+  <Option index="1">
+    <Value paramName="A">1</Value>
+    <Value paramName="C">3</Value>
+  </Option>
+</Ch1Setup>
+EOF
+ACU_MODE=apply acu add-setup "$REL" '' B 2 'type=I' 'before=C'
+rc_is 'before 定位 rc=0' "$?" '0'
+eq 'Param 插到 C 之前' "$(grep -n 'name="B"' "$REL" | head -1 | cut -d: -f1)" '3'
+eq 'Value 插到 C 之前' "$(grep -n 'paramName="B"' "$REL" | cut -d: -f1)" '7'
+acu check-setup "$REL" >/dev/null 2>&1
+rc_is 'before 后按下标对齐' "$?" '0'
+ACU_MODE=apply acu add-setup "$REL" '' D 4 'type=I' 'after=A'
+rc_is 'after 定位 rc=0' "$?" '0'
+eq 'Param 插到 A 之后' "$(grep -n 'name="D"' "$REL" | head -1 | cut -d: -f1)" '3'
+eq 'Value 插到 A 之后' "$(grep -n 'paramName="D"' "$REL" | cut -d: -f1)" '8'
+acu check-setup "$REL" >/dev/null 2>&1
+rc_is 'after 后按下标对齐' "$?" '0'
+ACU_MODE=apply acu add-setup "$REL" '' E 5 'type=I' 'before=C' 'after=A' 2>/dev/null
+eq 'before 与 after 同配时 before 生效' "$(grep -n 'name="E"' "$REL" | head -1 | cut -d: -f1)" '5'
+ACU_MODE=apply acu add-setup "$REL" '' F 6 'type=I' 'before=NoSuchParam' 2>"$TMP/rel.log"
+rc_is '基准缺失 rc=0' "$?" '0'
+grep_has '基准缺失告警' '! 未找到定位参数 NoSuchParam，已追加到末尾' "$TMP/rel.log"
+eq '基准缺失退化为末尾' "$(grep -n 'name="F"' "$REL" | head -1 | cut -d: -f1)" '7'
+
+# 空 value → 成对空标签；规范外属性按书写顺序；属性值转义
+ESC=$TMP/setup.esc
+cat >"$ESC" <<'EOF'
+<Ch1Setup>
+  <Param name="A" type="I"/>
+  <Option index="1">
+    <Value paramName="A">1</Value>
+  </Option>
+</Ch1Setup>
+EOF
+ACU_MODE=apply acu add-setup "$ESC" '' B '' 'zz=1' 'type=S' 'aa=2' 'maxLength=4' 'note=a "b" & c < d'
+rc_is '空 value + 额外属性 rc=0' "$?" '0'
+grep_has '空 value 渲染成对空标签' '    <Value paramName="B"></Value>' "$ESC"
+grep_has '规范键归位 + 规范外按书写顺序 + 转义' \
+    '  <Param name="B" type="S" maxLength="4" zz="1" aa="2" note="a &quot;b&quot; &amp; c &lt; d"/>' "$ESC"
+
+# 自闭合 Option / 无 Param：先展开再追加
+SELF=$TMP/setup.selfopt
+cat >"$SELF" <<'EOF'
+<Ch1Setup>
+  <Option index="1"/>
+</Ch1Setup>
+EOF
+ACU_MODE=apply acu add-setup "$SELF" '' A 1 'type=I'
+rc_is '自闭合 Option rc=0' "$?" '0'
+grep_has 'Param 落在 Option 之前' '  <Param name="A" type="I"/>' "$SELF"
+grep_has 'Option 已展开' '  </Option>' "$SELF"
+grep_has 'Value 缩进沿用父级' '    <Value paramName="A">1</Value>' "$SELF"
+acu check-setup "$SELF" >/dev/null 2>&1
+rc_is '自闭合 Option 展开后对齐' "$?" '0'
+
+# 尾随实体引用：新节点插在实体之前（与 Go AppendChild 一致）
+ENT=$TMP/setup.ent
+cat >"$ENT" <<'EOF'
+<Ch1Setup>
+  <Param name="A" type="I"/>
+  <Option index="1">
+    <Value paramName="A">1</Value>
+    &SimulatedFlag_Ch1;
+  </Option>
+</Ch1Setup>
+EOF
+ACU_MODE=apply acu add-setup "$ENT" '' B 2 'type=I'
+rc_is '尾随实体 rc=0' "$?" '0'
+eq '新 Value 在实体引用之前' "$(awk '/<Value paramName="B">/{print NR; exit}' "$ENT")" '6'
+eq '实体引用仍在最后' "$(awk '/&SimulatedFlag_Ch1;/{print NR; exit}' "$ENT")" '7'
+
+# 拒绝的输入一律 rc=2 且不写盘
+cp "$AS" "$TMP/setup.err"
+cp "$AS" "$TMP/setup.err.bak"
+ACU_MODE=apply acu add-setup "$TMP/setup.err" '' 'Bad Name' 1 >/dev/null 2>&1
+rc_is '非法参数名 rc=2' "$?" '2'
+ACU_MODE=apply acu add-setup "$TMP/setup.err" '' Ok 1 'Bad Attr=1' >/dev/null 2>&1
+rc_is '非法属性名 rc=2' "$?" '2'
+ACU_MODE=apply acu add-setup "$TMP/setup.err" '' Ok 1 'name=X' >/dev/null 2>&1
+rc_is '不接受 name 属性 rc=2' "$?" '2'
+ACU_MODE=apply acu add-setup "$TMP/setup.err" '' Ok 1 'noequals' >/dev/null 2>&1
+rc_is '属性未写成 key=value rc=2' "$?" '2'
+ACU_MODE=apply acu add-setup "$TMP/setup.err" 'path:Nope' Ok 1 >/dev/null 2>&1
+rc_is 'anchor 无匹配 rc=2' "$?" '2'
+same '出错用例一律不写盘' "$TMP/setup.err" "$TMP/setup.err.bak"
+
+# 多 <Option> / 多 anchor：无法保证按下标对齐，整体拒绝
+MULTIOPT=$TMP/setup.multiopt
+cat >"$MULTIOPT" <<'EOF'
+<Ch1Setup>
+  <Param name="A" type="I"/>
+  <Option index="1">
+    <Value paramName="A">1</Value>
+  </Option>
+  <Option index="2">
+    <Value paramName="A">1</Value>
+  </Option>
+</Ch1Setup>
+EOF
+cp "$MULTIOPT" "$TMP/setup.multiopt.bak"
+ACU_MODE=apply acu add-setup "$MULTIOPT" '' B 2 'type=I' >/dev/null 2>&1
+rc_is '多 Option rc=2' "$?" '2'
+same '多 Option 不写盘' "$MULTIOPT" "$TMP/setup.multiopt.bak"
+MULTIROOT=$TMP/setup.multiroot
+cat >"$MULTIROOT" <<'EOF'
+<R1>
+  <Param name="A" type="I"/>
+</R1>
+<R2>
+  <Param name="A" type="I"/>
+</R2>
+EOF
+cp "$MULTIROOT" "$TMP/setup.multiroot.bak"
+ACU_MODE=apply acu add-setup "$MULTIROOT" '' B 2 'type=I' >/dev/null 2>&1
+rc_is '多 anchor rc=2' "$?" '2'
+same '多 anchor 不写盘' "$MULTIROOT" "$TMP/setup.multiroot.bak"
+
+# CRLF / 末行无换行保真
+SCRLF=$TMP/setup.crlf
+printf '<Ch1Setup>\r\n  <Param name="A" type="I"/>\r\n  <Option index="1">\r\n    <Value paramName="A">1</Value>\r\n  </Option>\r\n</Ch1Setup>' >"$SCRLF"
+ACU_MODE=apply acu add-setup "$SCRLF" '' B 2 'type=I'
+rc_is 'CRLF 配置 add-setup rc=0' "$?" '0'
+eq 'CRLF 文件没有混入 LF 行' "$(head -n -1 "$SCRLF" | awk '$0 !~ /\r$/' | wc -l | tr -d ' ')" '0'
+grep_has '新 Param 行以 CRLF 结尾' $'  <Param name="B" type="I"/>\r' "$SCRLF"
+grep_has '新 Value 行以 CRLF 结尾' $'    <Value paramName="B">2</Value>\r' "$SCRLF"
+[ -n "$(tail -c 1 -- "$SCRLF")" ] && ok '末行仍无换行符' || bad '末行被补了换行符'
+
+echo '== 21. remove-setup：Param/Value 成对删除'
+RS=$TMP/setup.rm
+cp "$AS" "$RS"
+ACU_MODE=apply acu remove-setup "$RS" '' SourceDCCurrentMax
+rc_is 'remove-setup rc=0' "$?" '0'
+grep_not 'Param 已删除' 'SourceDCCurrentMax' "$RS"
+acu check-setup "$RS" >/dev/null 2>&1
+rc_is '删除后 check-setup 通过' "$?" '0'
+cp "$RS" "$TMP/setup.rm.after"
+ACU_MODE=apply acu remove-setup "$RS" '' SourceDCCurrentMax 2>/dev/null
+rc_is '二次 remove-setup rc=1' "$?" '1'
+same '二次 remove-setup 零字节改动' "$RS" "$TMP/setup.rm.after"
+
+# 同名重复出现：两侧各删几处
+RMDUP=$TMP/setup.rmdup
+cat >"$RMDUP" <<'EOF'
+<Ch1Setup>
+  <Param name="A" type="I"/>
+  <Param name="A" type="I"/>
+  <Param name="B" type="I"/>
+  <Option index="1">
+    <Value paramName="A">1</Value>
+    <Value paramName="A">1</Value>
+    <Value paramName="B">2</Value>
+  </Option>
+</Ch1Setup>
+EOF
+ACU_MODE=apply acu remove-setup "$RMDUP" '' A 2>"$TMP/rmdup.log"
+rc_is '同名重复删除 rc=0' "$?" '0'
+grep_has '删除处数' '（4 处）' "$TMP/rmdup.log"
+grep_not '同名项全部删除' 'name="A"' "$RMDUP"
+grep_not '同名 Value 全部删除' 'paramName="A"' "$RMDUP"
+grep_has '其余参数保留' 'name="B"' "$RMDUP"
+
+# 多 Option：无法保证成对删除，整体拒绝
+cp "$MULTIOPT" "$TMP/setup.rmmulti"
+cp "$MULTIOPT" "$TMP/setup.rmmulti.bak"
+ACU_MODE=apply acu remove-setup "$TMP/setup.rmmulti" '' A >/dev/null 2>&1
+rc_is '多 Option remove-setup rc=2' "$?" '2'
+same '多 Option 删除不写盘' "$TMP/setup.rmmulti" "$TMP/setup.rmmulti.bak"
+echo '== 22. XML 声明 / DOCTYPE / 处理指令：跳过不建树'
+DECL=$TMP/setup.decl
+cat >"$DECL" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE Ch1Setup [
+<!ENTITY SimulatedFlag_Ch1 "">
+<!ENTITY Ctrl_Ch1 SYSTEM "./x">
+ ]>
+<Ch1Setup>
+  <Param name="A" type="I"/>
+  <Option index="1">
+    <Value paramName="A">1</Value>
+    &SimulatedFlag_Ch1;
+  </Option>
+</Ch1Setup>
+EOF
+acu check "$DECL" >/dev/null 2>&1
+rc_is '带声明与 DOCTYPE 的文件可解析' "$?" '0'
+eq '根元素深度为 0' "$(acu nodes "$DECL" | awk -F'\t' '$3 == 0 {print $5}')" 'Ch1Setup'
+eq 'DOCTYPE 内的 ENTITY 不建树' "$(acu nodes "$DECL" | awk -F'\t' '$5 == "!ENTITY"' | wc -l | tr -d ' ')" '0'
+acu check-setup "$DECL" >/dev/null 2>&1
+rc_is '带声明文件 check-setup 通过' "$?" '0'
+ACU_MODE=apply acu add-setup "$DECL" '' B 2 'type=I'
+rc_is '带声明文件 add-setup rc=0' "$?" '0'
+grep_has 'XML 声明原文保留' '<?xml version="1.0" encoding="UTF-8"?>' "$DECL"
+grep_has 'DOCTYPE 原文保留' '<!DOCTYPE Ch1Setup \[' "$DECL"
+eq '新 Value 在实体引用之前' "$(awk '/<Value paramName="B">/{print NR; exit}' "$DECL")" '11'
+eq '实体引用仍在最后' "$(awk '/&SimulatedFlag_Ch1;/{print NR; exit}' "$DECL")" '12'
+acu check-setup "$DECL" >/dev/null 2>&1
+rc_is '带声明文件新增后仍对齐' "$?" '0'
+
+# 未闭合的 DOCTYPE / 处理指令必须被发现，而不是悄悄当成元素
+printf '<?xml version="1.0"?>\n<!DOCTYPE A [\n<A>\n</A>\n' >"$TMP/bad.doctype"
+acu check "$TMP/bad.doctype" >/dev/null 2>&1
+[ "$?" -ne 0 ] && ok '未闭合 DOCTYPE 能被发现' || bad '未闭合 DOCTYPE 应报错'
+printf '<?xml version="1.0"\n<A/>\n' >"$TMP/bad.pi"
+acu check "$TMP/bad.pi" >/dev/null 2>&1
+[ "$?" -ne 0 ] && ok '未闭合处理指令能被发现' || bad '未闭合处理指令应报错'
 echo
 printf '通过 %d 项，失败 %d 项\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

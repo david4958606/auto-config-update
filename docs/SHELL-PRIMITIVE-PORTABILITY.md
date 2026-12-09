@@ -71,8 +71,8 @@ Go feature 定义包含 18 个动作键，另有 `new-file`。`include-entity` �
 | 原语 | 判断 | 主要工作 |
 |---|---|---|
 | `add-recipe` | 中等成本，值得做 | 定位 RecipeClass/RecipeExecutor、类名 glob、按参数名判重、相对插入 |
-| `add-setup` | 可做，必须配套校验 | 两侧分别判重和补缺、相对位置、最终按下标一致 |
-| `remove-setup` | 可做，必须成对处理 | 删除两侧对应项，不能留下错位或遗漏 |
+| `add-setup` | **已实现（shell 0.3.0）** | 两侧分别判重和补缺、相对位置、最终按下标一致；配套 `check-setup` |
+| `remove-setup` | **已实现（shell 0.3.0）** | 成对删除；多 `<Option>` 时整体拒绝 |
 | `wrap` | 整行受限版中等成本 | 确定连续区间、保留原文、正确插入包裹标记 |
 | `uncomment` | 中等成本，不依赖 XML 树 | 跨行缓冲及标记定位，支持内联标记并保留原始换行 |
 
@@ -87,7 +87,14 @@ Go 的 `add-setup` 会分别判断 Param/Value 是否存在，只补缺失的一
 - **第 i 个 Param 与第 i 个 Value 同名**；
 - 身份属性名大小写正确且没有缺失。
 
-shell 的 `check-config` 目前只是对索引中的 Control/Interlock 片段做解析检查，**不是 Setup 语义校验器**。
+shell 的 `check-config` 只是对索引中的 Control/Interlock 片段做解析检查，**不是 Setup 语义校验器**——所以
+`add-setup` 必须与 `check-setup` 同批交付。**shell 0.3.0 已同时落地 `add-setup` / `remove-setup` /
+`check-setup` / `check-setup-config`**，并与 Go 做过逐字节差分（见 §5.1）。两处有意分歧：
+
+- **多 `<Option>` 直接拒绝**（rc=2）。Go 只改首个 `<Option>`，在多 Option 文件上会让 Param/Value 按下标错位，
+  随后被它自己的 `setupcheck` 拦下；shell 提前拒绝更安全。
+- **shell 没有 apply 期自检闸门**。Go 的 `apply` 写盘后会跑 `setupcheck` 并以非零退出码拦截，shell 需要调用方
+  在 apply 之后显式执行 `acu check-setup-config`。
 
 依据：[Setup 添加](../internal/ops/ops.go#L713-L795)、[Setup 删除](../internal/ops/ops.go#L929-L953)、[Go 校验口径](../internal/setupcheck/setupcheck.go#L1-L26)、[shell 检查入口](../shell/acu.sh#L183-L201)。
 
@@ -167,18 +174,32 @@ shell `path:A/B/@C` 是逐层父子路径；Go class anchor 可以搜索后代�
 | 场景 | 实际表现 | 影响 |
 |---|---|---|
 | `del-node` 连续执行两次 | 首次返回 0，第二次无匹配返回 2 | 第二次无额外字节修改，但不是约定的 no-op 返回 1 |
-| `class='Old'` 执行 `set-class` | 属性保持旧值，返回 1 | 解析器能识别单引号，修改器却只搜索双引号形式 |
-| 同时命中双引号和单引号 class | 只修改双引号节点，返回 0 并写盘 | 编辑过程的错误未阻止部分结果落盘 |
+| `class='Old'` 执行 `set-class` | 属性保持旧值，返回 2（拒绝） | 解析器能识别单引号，修改器却只搜索双引号形式；0.3.0 起明确拒绝而不是当作 no-op |
+| 同时命中双引号和单引号 class | 0.3.0 起整体拒绝（rc=2、不写盘） | 编辑期错误闸门已生效 |
+| 同一行写多个自闭合标签（`<A/><B/>`）执行 `del-node` | 0.3.0 起判为“与其它内容同行”并拒绝 | 此前 `element_only()` 只看行尾是否 `/>`，会把整行删掉、误伤同行邻居 |
 | 仅后代包含实体，对父节点执行 `add-entity` | 返回 1，不追加 | shell 按整个行区间判重；Go 按直接实体子节点判重 |
 | plan 新增节点后，再向新节点添加方法 | 第二步返回 2 | 连续 plan 缺少共享工作状态 |
 
-其中应最先处理的是：**编辑过程出错仍可能被当作成功并写入部分结果。** 当前编辑函数可能调用 `parseerror()` 后继续，而 `finish()` 仅根据 `changed` 决定退出码。
+其中“编辑过程出错仍可能被当作成功并写入部分结果”与“同行多标签被误判为独占行”两类问题，
+**已在 shell 0.3.0 修复**：`finish()` 现在先检查 `errcount` 再决定是否输出，`element_only()` 改为按行内
+`<` 的个数判定独占行。其余差异（`del-node` 无匹配返回 2、单引号属性、实体判重范围、连续 plan 无共享
+工作副本）仍然存在。
+
+### 5.1 Setup 原语的差分结果（shell 0.3.0）
+
+与 Go 二进制（`make amd64`）在临时夹具上对照，全部**逐字节一致**：基础追加、`before`、`after`、
+只缺 Param、只缺 Value、无 `<Option>`、空 value、`attrs` 覆盖与规范外属性顺序、文本/属性转义、基准缺失退化、
+带 XML 声明与 DOCTYPE、CRLF（共 13 个场景）。校验器输出与 Go `check`（`setupcheck`）在 7 个夹具上逐条一致，
+含 35 条问题时的“已列出前 10 处”截断。
+
+期间发现并修复了一个会直接挡住现场文件的问题：`scan()` 原先不认 `<?xml ... ?>` 与 `<!DOCTYPE ... [ ... ]>`，
+带 XML 声明 / DOCTYPE 的 Setup 文件会被判成“开标签跨行”而拒绝一切编辑。
 
 源码依据：[属性编辑](../shell/acu.awk#L611-L651)、[结束处理](../shell/acu.awk#L255-L271)、[删除节点](../shell/acu.awk#L680-L695)、[实体判重](../shell/acu.awk#L808-L850)。
 
 ### 验证覆盖与限制
 
-- 执行 `bash shell/test.sh`：**227 项通过，0 项失败，退出码 0**。[测试脚本](../shell/test.sh)
+- 执行 `bash shell/test.sh`：**269 项通过，0 项失败，退出码 0**（含 0.3.0 新增的 110 项）。[测试脚本](../shell/test.sh)
 - 本机工具链：bash 5.3.15、gawk 5.4.1。
 - 没有在 bash 4.1 / gawk 3.1 上实际运行，不能据此宣称旧环境兼容性已验证。
 - 补充夹具属于本次手工验证，尚未加入回归测试。
@@ -190,7 +211,7 @@ shell `path:A/B/@C` 是逐层父子路径；Go class anchor 可以搜索后代�
 |---|---|---|
 | P0：可靠性 | 编辑错误阻止写盘、无匹配返回语义、属性定位、连续 plan 工作副本 | 先保证已有能力可可靠组合 |
 | P1：通用能力 | `set-attr`、叶子版 `set-text`、`add-element`、`add-io`、`rename-node`；共用定位机制 | 覆盖大部分局部配置升级 |
-| P2：领域能力 | 先 `add-recipe`；配套 Setup 校验后再做 `add-setup/remove-setup` | 保证结构及序列一致性 |
+| P2：领域能力 | `add-setup` / `remove-setup` + `check-setup` 已于 shell 0.3.0 落地；`add-recipe` 仍待做 | 保证结构及序列一致性 |
 | P3：按需增强 | `add-comment/add-blank`、受限 `wrap`、`uncomment`、`new-file` | 按实际业务收益排序 |
 | 暂缓 | 完整任意 `add-xml`、任意 XML 格式编辑、完整 YAML feature 引擎 | 避免将原语库扩张为另一套通用引擎 |
 

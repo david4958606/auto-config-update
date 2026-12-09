@@ -10,6 +10,7 @@
 # 输入全部经环境变量 ACU_* 传入（避免 awk -v 的转义解释）：
 #   ACU_OP ACU_FILE ACU_SEL ACU_NAME ACU_VALUE ACU_OLD ACU_CLASS ACU_TAG ACU_ATTRS
 #   ACU_CHILDREN ACU_ENTITY ACU_COMMENT ACU_CONFIG
+#   ACU_SETUP_ATTRS（每行一个 key=value）ACU_BEFORE ACU_AFTER（add-setup 的定位基准参数名）
 # 输出：
 #   查询类 op  -> stdout = 结果（TAB 分隔）
 #   编辑类 op  -> stdout = 修改后的完整文件内容；stderr = '+'/'-'/'!' 日志
@@ -111,14 +112,18 @@ function load(path,  line) {
 
 # 扫描当前 lines[]，填充元素表：st/en=起止行，dep=深度(根=0)，ind=缩进，tg=标签，
 # cl=class，ty=type，slf=自闭合，par=父元素 id，val=单行元素文本(已解码)。
-function scan(  ln, line, n, i, c, s, k, tagtext, nm, attrs, selfc, rest, m, k2, cname, text, id, j, expected, found, inline, incdata) {
+function scan(  ln, line, n, i, c, s, k, tagtext, nm, attrs, selfc, rest, m, k2, cname, text, id, j, expected, found, inline, incdata, inpi, indoctype, dtdepth, dtquote) {
     split("", st); split("", en); split("", dep); split("", ind); split("", tg)
-    split("", cl); split("", ty); split("", slf); split("", par); split("", val)
+    split("", cl); split("", ty); split("", slf); split("", par); split("", val); split("", at)
     split("", stackid); split("", stacktag)
     nrec = 0
     sp = 0
     incomment = 0
     incdata = 0
+    inpi = 0
+    indoctype = 0
+    dtdepth = 0
+    dtquote = ""
     for (ln = 1; ln <= nlines; ln++) {
         line = lines[ln]
         match(line, /^[ \t]*/)
@@ -142,8 +147,53 @@ function scan(  ln, line, n, i, c, s, k, tagtext, nm, attrs, selfc, rest, m, k2,
                 incdata = 0
                 continue
             }
+            if (inpi) {
+                s = substr(line, i)
+                j = index(s, "?>")
+                if (j == 0) { i = n + 1; break }
+                i = i + j + 1
+                inpi = 0
+                continue
+            }
+            if (indoctype) {
+                # DOCTYPE 内部子集：按引号与方括号深度找"深度归零后的第一个 >"，
+                # 这样 <!ENTITY ...> 里的 > 不会提前结束声明（可跨行）。
+                while (i <= n) {
+                    c = substr(line, i, 1)
+                    if (dtquote != "") {
+                        if (c == dtquote) dtquote = ""
+                    } else if (c == "\"" || c == "'") {
+                        dtquote = c
+                    } else if (c == "[") {
+                        dtdepth++
+                    } else if (c == "]") {
+                        dtdepth--
+                    } else if (c == ">" && dtdepth <= 0) {
+                        indoctype = 0
+                        i++
+                        break
+                    }
+                    i++
+                }
+                continue
+            }
             c = substr(line, i, 1)
             if (c != "<") { i++; continue }
+            if (substr(line, i, 2) == "<?") {
+                # 处理指令（<?xml ... ?> 等）：不建树，整段跳过，可跨行。
+                s = substr(line, i + 2)
+                j = index(s, "?>")
+                if (j == 0) { inpi = 1; i = n + 1; break }
+                i = i + 2 + j + 1
+                continue
+            }
+            if (substr(line, i, 9) == "<!DOCTYPE") {
+                indoctype = 1
+                dtdepth = 0
+                dtquote = ""
+                i = i + 9
+                continue
+            }
             if (substr(line, i, 4) == "<!--") {
                 s = substr(line, i + 4)
                 j = index(s, "-->")
@@ -227,6 +277,7 @@ function scan(  ln, line, n, i, c, s, k, tagtext, nm, attrs, selfc, rest, m, k2,
             tg[id] = nm
             cl[id] = getattr(attrs, "class")
             ty[id] = getattr(attrs, "type")
+            at[id] = attrs
             slf[id] = selfc ? 1 : 0
             val[id] = (inline && text != "") ? decode(text) : ""
             if (!selfc && !inline) {
@@ -238,6 +289,8 @@ function scan(  ln, line, n, i, c, s, k, tagtext, nm, attrs, selfc, rest, m, k2,
     }
     if (incomment) parseerror("文件结束仍在注释块内")
     if (incdata) parseerror("文件结束仍在 CDATA 块内")
+    if (inpi) parseerror("文件结束仍在处理指令内")
+    if (indoctype) parseerror("文件结束仍在 DOCTYPE 声明内")
     if (sp > 0) {
         for (j = sp; j >= 1; j--) en[stackid[j]] = nlines
         parseerror("文件结束仍有 " sp " 个元素未闭合（已按末行收口）")
@@ -254,6 +307,11 @@ function emit(s) {
 # 输出修改结果并返回退出码；未命中的行逐字输出。
 # noeol=1 表示原文件末行没有换行符，此时末行也必须原样不带换行输出。
 function finish(  ln, k, last) {
+    # 编辑期任何 parseerror 都拒绝提交：不能把部分结果当成成功写盘。
+    if (errcount > 0) {
+        outln("! 编辑过程有 " errcount " 处错误，不输出结果")
+        exit(2)
+    }
     for (ln = 1; ln <= nlines; ln++) {
         if (injectn[ln] > 0) {
             for (k = 1; k <= injectn[ln]; k++) emit(inject[ln, k])
@@ -277,13 +335,16 @@ function curline(ln) {
 }
 
 # 判断元素是否独占一行（用于安全地整行删除/改写）
-function element_only(ln, id,  t, nm) {
+function element_only(ln, id,  t, nm, n) {
     t = trim(curline(ln))
     nm = tg[id]
     if (substr(t, 1, length(nm) + 1) != "<" nm) return 0
-    if (slf[id]) return (t ~ /\/>$/)
-    if (st[id] == en[id]) return (t ~ ("</" nm ">$"))
-    return (t ~ />$/)
+    # 统计行内 '<' 个数：元素独占一行时，自闭合与多行起始行只有 1 个，同行成对标签恰好 2 个。
+    # 出现其它数量说明同一行还有别的标签或混合内容，整行编辑会误伤邻居，必须判为"不独占"。
+    n = gsub(/</, "<", t)
+    if (slf[id]) return (n == 1 && t ~ /\/>$/)
+    if (st[id] == en[id]) return (n == 2 && t ~ ("</" nm ">$"))
+    return (n == 1 && t ~ />$/)
 }
 
 # ---------------- 选择器 ----------------
@@ -982,6 +1043,519 @@ function op_add_entity(  id, ln, t, closeind) {
     finish()
 }
 
+# ---------------- Setup：Param/Value 成对原语与一致性校验 ----------------
+
+# 解析属性串，填充 PA_NAME[]/PA_VAL[]/PA_N（分词规则与 getattr 一致：支持单/双引号与裸值，
+# 未闭合引号取到串尾）。供大小写不敏感的身份属性查询复用。
+function parse_attrs(attrs,  i, n, j, nm, q, val) {
+    split("", PA_NAME); split("", PA_VAL)
+    PA_N = 0
+    i = 1
+    n = length(attrs)
+    while (i <= n) {
+        while (i <= n && isws(substr(attrs, i, 1))) i++
+        if (i > n) break
+        j = i
+        while (j <= n && !isws(substr(attrs, j, 1)) && substr(attrs, j, 1) != "=") j++
+        nm = substr(attrs, i, j - i)
+        i = j
+        while (i <= n && isws(substr(attrs, i, 1))) i++
+        val = ""
+        if (substr(attrs, i, 1) == "=") {
+            i++
+            while (i <= n && isws(substr(attrs, i, 1))) i++
+            q = substr(attrs, i, 1)
+            if (q == "\"" || q == "'") {
+                i++
+                j = index(substr(attrs, i), q)
+                if (j == 0) {
+                    val = substr(attrs, i)
+                    i = n + 1
+                } else {
+                    val = substr(attrs, i, j - 1)
+                    i = i + j
+                }
+            } else {
+                j = i
+                while (j <= n && !isws(substr(attrs, j, 1))) j++
+                val = substr(attrs, i, j - i)
+                i = j
+            }
+        }
+        PA_N++
+        PA_NAME[PA_N] = nm
+        PA_VAL[PA_N] = val
+    }
+}
+
+# 身份属性查询（大小写不敏感兜底），结果写全局：
+#   GI_VAL=取到的值  GI_EXACT=是否精确命中  GI_WRONG=大小写写错的实际属性名（无则空）
+# 口径同 Go setupcheck.identityAttr：精确写法优先；两者并存时仍报告写法缺陷。
+function getattr_ci(attrs, want,  i) {
+    parse_attrs(attrs)
+    GI_VAL = ""
+    GI_EXACT = 0
+    GI_WRONG = ""
+    for (i = 1; i <= PA_N; i++) {
+        if (PA_NAME[i] == want) {
+            if (!GI_EXACT) { GI_VAL = PA_VAL[i]; GI_EXACT = 1 }
+        } else if (GI_WRONG == "" && tolower(PA_NAME[i]) == tolower(want)) {
+            GI_WRONG = PA_NAME[i]
+            if (!GI_EXACT) GI_VAL = PA_VAL[i]
+        }
+    }
+}
+
+function has_ancestor_tag(id, tag,  d) {
+    d = par[id]
+    while (d > 0) {
+        if (tg[d] == tag) return 1
+        d = par[d]
+    }
+    return 0
+}
+
+# 返回 parent 下首个 <tag key="value"> 的直接子节点 id（属性名精确匹配），无则 0。
+function named_child(parent, tag, key, value,  c) {
+    for (c = parent + 1; c <= nrec; c++) {
+        if (dep[c] <= dep[parent]) break
+        if (par[c] != parent) continue
+        if (tg[c] != tag) continue
+        if (getattr(at[c], key) == value) return c
+    }
+    return 0
+}
+
+function first_child_of_tag(parent, tag,  c) {
+    for (c = parent + 1; c <= nrec; c++) {
+        if (dep[c] <= dep[parent]) break
+        if (par[c] != parent) continue
+        if (tg[c] == tag) return c
+    }
+    return 0
+}
+
+function last_child_of_tag(parent, tag,  c, r) {
+    r = 0
+    for (c = parent + 1; c <= nrec; c++) {
+        if (dep[c] <= dep[parent]) break
+        if (par[c] != parent) continue
+        if (tg[c] == tag) r = c
+    }
+    return r
+}
+
+# 起始行/结束行是否"独占"：只有独占时才能安全地在其前/后插入整行。
+function start_line_clean(id) {
+    return element_only(st[id], id)
+}
+
+function end_line_clean(id,  t) {
+    if (st[id] == en[id]) return element_only(st[id], id)
+    t = trim(curline(en[id]))
+    return (t == "</" tg[id] ">")
+}
+
+# 计算"追加到元素 id 子节点末尾"的插入行号：闭标签独占一行时插在闭标签之前；
+# 若最后一个子节点是实体引用行，则插在该实体行之前（与 Go AppendChild"实体永远在最后"一致）。
+# 返回 0 表示形态不支持（已 parseerror）。
+function append_line(id,  t) {
+    t = trim(curline(en[id]))
+    if (t != "</" tg[id] ">") {
+        parseerror("第 " en[id] " 行 </" tg[id] "> 与其它内容同行，暂不支持在其内追加")
+        return 0
+    }
+    if (en[id] - 1 > st[id]) {
+        t = curline(en[id] - 1)
+        if (t ~ /^[ \t]*&[A-Za-z0-9_.:-]+;[ \t\r]*$/) return en[id] - 1
+    }
+    return en[id]
+}
+
+# 把 newline 追加到元素 id 的子节点末尾；id 为自闭合/同行成对标签时先局部展开。
+# 返回 1=已插入；0=出错（已 parseerror）。
+function place_append(id, newline, what,  ln, t, closeind) {
+    if (slf[id] || st[id] == en[id]) {
+        if (!element_only(st[id], id)) {
+            parseerror("第 " st[id] " 行 <" tg[id] "> 与其它内容同行，暂不支持新增" what)
+            return 0
+        }
+        t = curline(st[id])
+        if (slf[id]) sub(/\/>[ \t\r]*$/, ">", t)
+        else sub(("</" tg[id] ">[ \t\r]*$"), "", t)
+        closeind = ind[id]
+        deleted[st[id]] = 1
+        inject[st[id], ++injectn[st[id]]] = t
+        inject[st[id], ++injectn[st[id]]] = ind[id] step_indent() newline
+        inject[st[id], ++injectn[st[id]]] = closeind "</" tg[id] ">"
+        return 1
+    }
+    ln = append_line(id)
+    if (ln == 0) return 0
+    inject[ln, ++injectn[ln]] = child_indent(id) newline
+    return 1
+}
+
+# 把 newline 插到 parent 下（tag/key 用于 before/after 按属性值定位）：
+#   before=基准 → 插到基准之前；after=基准 → 插到基准之后（基准是最后一个子节点时落到末尾）；
+#   基准在本 parent 下找不到 → 退化到默认位置并置 miss_loc=1（由调用方 ! 告警）。
+#   默认位置：tag=="Param" 落在 Param 序列末尾（最后一个 Param 之后；无 Param 则首个 Option 之前；
+#   都没有则父末尾）；其它 tag 落在父末尾（尾随实体引用之前）。
+# 返回 1=已插入；0=出错（已 parseerror）。
+function place_named(parent, tag, key, newline, what,  base, loc, c, lp, fo, ln) {
+    miss_loc = 0
+    base = ""
+    loc = ""
+    if (before_name != "") { base = before_name; loc = "before" }
+    else if (after_name != "") { base = after_name; loc = "after" }
+    if (base != "") {
+        c = named_child(parent, tag, key, base)
+        if (c > 0) {
+            if (loc == "before") {
+                if (!start_line_clean(c)) {
+                    parseerror("第 " st[c] " 行 <" tg[c] "> 与其它内容同行，暂不支持在其前插入" what)
+                    return 0
+                }
+                inject[st[c], ++injectn[st[c]]] = ind[c] newline
+                return 1
+            }
+            if (!end_line_clean(c)) {
+                parseerror("第 " en[c] " 行 <" tg[c] "> 与其它内容同行，暂不支持在其后插入" what)
+                return 0
+            }
+            ln = en[c] + 1
+            if (ln > nlines) {
+                parseerror("第 " en[c] " 行 <" tg[c] "> 之后没有可用的插入位置")
+                return 0
+            }
+            inject[ln, ++injectn[ln]] = ind[c] newline
+            return 1
+        }
+        miss_loc = 1
+    }
+    if (tag == "Param") {
+        lp = last_child_of_tag(parent, "Param")
+        if (lp > 0) {
+            if (!end_line_clean(lp)) {
+                parseerror("第 " en[lp] " 行 <" tg[lp] "> 与其它内容同行，暂不支持在其后插入" what)
+                return 0
+            }
+            ln = en[lp] + 1
+            if (ln > nlines) {
+                parseerror("第 " en[lp] " 行 <" tg[lp] "> 之后没有可用的插入位置")
+                return 0
+            }
+            inject[ln, ++injectn[ln]] = ind[lp] newline
+            return 1
+        }
+        fo = first_child_of_tag(parent, "Option")
+        if (fo > 0) {
+            if (!start_line_clean(fo)) {
+                parseerror("第 " st[fo] " 行 <" tg[fo] "> 与其它内容同行，暂不支持在其前插入" what)
+                return 0
+            }
+            inject[st[fo], ++injectn[st[fo]]] = ind[fo] newline
+            return 1
+        }
+    }
+    return place_append(parent, newline, what)
+}
+
+function setup_canonical(k,  order, j, ncan) {
+    ncan = split("dataObject type min max maxLength descriptorList units accuracy default", order, " ")
+    for (j = 1; j <= ncan; j++) if (order[j] == k) return 1
+    return 0
+}
+
+# 组装 <Param> 的属性串（结果写 setup_attr_str）：首属性固定 name=<param>，其后按设备 Setup 的
+# 规范顺序输出已配置的项，规范顺序之外的属性按书写顺序追加（口径同 Go renderParamAttrs）。
+# 输入 setup_attrs_str：每行一个 key=value（值可含 "=" 与空格）。同名规范键以最后一个为准。
+# 返回 1=成功；0=参数非法（已 outln）。
+function build_setup_attrs(  n, arr, i, s, p, k, v, j, order, ncan, found) {
+    split("", SK); split("", SV)
+    SK_N = 0
+    n = split(setup_attrs_str, arr, "\n")
+    for (i = 1; i <= n; i++) {
+        s = arr[i]
+        if (s == "") continue
+        p = index(s, "=")
+        if (p == 0) { outln("! 属性须写成 key=value: " s); return 0 }
+        k = substr(s, 1, p - 1)
+        v = substr(s, p + 1)
+        if (bad_name(k)) { outln("! 非法属性名: " k "（只接受 XML Name 字符）"); return 0 }
+        if (k == "name") { outln("! add-setup 不接受 name 属性（由 param 决定）"); return 0 }
+        SK_N++
+        SK[SK_N] = k
+        SV[SK_N] = v
+    }
+    setup_attr_str = " name=\"" encode_attr(name) "\""
+    ncan = split("dataObject type min max maxLength descriptorList units accuracy default", order, " ")
+    for (j = 1; j <= ncan; j++) {
+        found = 0
+        v = ""
+        for (i = 1; i <= SK_N; i++) {
+            if (SK[i] == order[j]) { v = SV[i]; found = 1 }
+        }
+        if (found) setup_attr_str = setup_attr_str " " order[j] "=\"" encode_attr(v) "\""
+    }
+    for (i = 1; i <= SK_N; i++) {
+        if (setup_canonical(SK[i])) continue
+        setup_attr_str = setup_attr_str " " SK[i] "=\"" encode_attr(SV[i]) "\""
+    }
+    return 1
+}
+
+# add-setup：向 anchor（缺省=文件根元素）下成对追加 <Param name=.../> 与其 <Option> 里的
+# <Value paramName=...>value</Value>。两侧各自按 name / paramName 判重，只补缺失的一侧（幂等）。
+# 位置口径同 Go ops.AddSetupPair：默认各自落到序列末尾；before/after 按基准参数名同步定位两侧
+# （before 优先），基准在某侧找不到时退化为末尾并 ! 告警；找不到 <Option> 只加 Param 并 ! 告警。
+# anchor 下有多个 <Option> 时拒绝：Go 只改首个 Option，会让 Param/Value 按下标错位。
+function op_add_setup(  id, c, opt, optcnt, hasp, added_p, added_v, r, pline, vline, warnloc, warnopt, locname, parts) {
+    select_sel()
+    if (nsel == 0) { outln("! anchor 无匹配: " sel); exit(2) }
+    if (nsel > 1) { outln("! add-setup 需要唯一 anchor，实际命中 " nsel " 个: " sel); exit(2) }
+    if (name == "") { outln("! add-setup 缺少 param 名"); exit(2) }
+    if (bad_name(name)) { outln("! 非法参数名: " name "（只接受 XML Name 字符）"); exit(2) }
+    if (before_name != "" && bad_name(before_name)) { outln("! 非法 before 参数名: " before_name); exit(2) }
+    if (after_name != "" && bad_name(after_name)) { outln("! 非法 after 参数名: " after_name); exit(2) }
+    if (!build_setup_attrs()) exit(2)
+    for (id = 1; id <= nrec; id++) if (selmark[id]) break
+
+    hasp = 0
+    opt = 0
+    optcnt = 0
+    for (c = id + 1; c <= nrec; c++) {
+        if (dep[c] <= dep[id]) break
+        if (par[c] != id) continue
+        if (tg[c] == "Param" && getattr(at[c], "name") == name) hasp = 1
+        if (tg[c] == "Option") { optcnt++; if (opt == 0) opt = c }
+    }
+    if (optcnt > 1) {
+        outln("! <" tg[id] "> 下有 " optcnt " 个 <Option>，无法保证 Param/Value 按下标对齐，已拒绝")
+        exit(2)
+    }
+
+    added_p = 0
+    added_v = 0
+    warnloc = 0
+    warnopt = 0
+    if (!hasp) {
+        pline = "<Param" setup_attr_str "/>"
+        r = place_named(id, "Param", "name", pline, " <Param>")
+        if (r == 1) added_p = 1
+        if (miss_loc) warnloc = 1
+    }
+    if (opt == 0) {
+        if (added_p) warnopt = 1
+    } else if (named_child(opt, "Value", "paramName", name) == 0) {
+        vline = "<Value paramName=\"" encode_attr(name) "\">" encode(value) "</Value>"
+        r = place_named(opt, "Value", "paramName", vline, " <Value>")
+        if (r == 1) added_v = 1
+        if (miss_loc) warnloc = 1
+    }
+
+    if (errcount > 0) { outln("! 编辑过程有 " errcount " 处错误，不输出结果"); exit(2) }
+    if (!added_p && !added_v) {
+        if (opt == 0) outln("- Setup 参数 " name " 已存在（未找到 <Option>）")
+        else outln("- Setup 参数 " name " 及其取值已存在")
+        finish()
+        return
+    }
+    parts = ""
+    if (added_p) parts = "Param"
+    if (added_v) parts = (parts == "") ? "Value" : parts "+Value"
+    changed = 1
+    outln("+ 新增 Setup 参数 " name "（" parts "）")
+    if (warnopt) outln("! 未找到 <Option>，未加取值")
+    if (warnloc) {
+        locname = (before_name != "") ? before_name : after_name
+        outln("! 未找到定位参数 " locname "，已追加到末尾")
+    }
+    finish()
+}
+
+# remove-setup：按 param 名成对删除——anchor 下所有 <Param name=X>，与该 anchor 首个 <Option>
+# 下所有 <Value paramName=X>。两侧各自独立匹配（有几处删几处）；都不存在 → no-op（幂等）。
+# anchor 下有多个 <Option> 时拒绝（无法保证成对删除）。
+function op_remove_setup(  id, c, h, opt, optcnt, nh, hits, ln) {
+    select_sel()
+    if (nsel == 0) { outln("! anchor 无匹配: " sel); exit(2) }
+    if (nsel > 1) { outln("! remove-setup 需要唯一 anchor，实际命中 " nsel " 个: " sel); exit(2) }
+    if (name == "") { outln("! remove-setup 缺少 param 名"); exit(2) }
+    if (bad_name(name)) { outln("! 非法参数名: " name "（只接受 XML Name 字符）"); exit(2) }
+    for (id = 1; id <= nrec; id++) if (selmark[id]) break
+
+    split("", hits)
+    nh = 0
+    opt = 0
+    optcnt = 0
+    for (c = id + 1; c <= nrec; c++) {
+        if (dep[c] <= dep[id]) break
+        if (par[c] != id) continue
+        if (tg[c] == "Option") { optcnt++; if (opt == 0) opt = c; continue }
+        if (tg[c] == "Param" && getattr(at[c], "name") == name) hits[++nh] = c
+    }
+    if (optcnt > 1) {
+        outln("! <" tg[id] "> 下有 " optcnt " 个 <Option>，无法保证成对删除，已拒绝")
+        exit(2)
+    }
+    if (opt > 0) {
+        for (c = opt + 1; c <= nrec; c++) {
+            if (dep[c] <= dep[opt]) break
+            if (par[c] != opt) continue
+            if (tg[c] == "Value" && getattr(at[c], "paramName") == name) hits[++nh] = c
+        }
+    }
+    if (nh == 0) {
+        outln("- Setup 参数 " name " 及其取值不存在，无需删除")
+        finish()
+        return
+    }
+    for (h = 1; h <= nh; h++) {
+        c = hits[h]
+        if (!start_line_clean(c) || !end_line_clean(c)) {
+            parseerror("第 " st[c] " 行 <" tg[c] "> 与其它内容同行或闭标签不独占一行，暂不支持删除")
+            continue
+        }
+        for (ln = st[c]; ln <= en[c]; ln++) deleted[ln] = 1
+    }
+    if (errcount > 0) { outln("! 编辑过程有 " errcount " 处错误，不输出结果"); exit(2) }
+    changed = 1
+    outln("+ 删除 Setup 参数 " name "（" nh " 处）")
+    finish()
+}
+
+# 字符串数组插入排序（不依赖 gawk 的 asort，兼容 gawk 3.1）。
+function sort_names(arr, n,  i, j, t) {
+    for (i = 2; i <= n; i++) {
+        t = arr[i]
+        j = i - 1
+        while (j >= 1 && arr[j] > t) { arr[j + 1] = arr[j]; j-- }
+        arr[j + 1] = t
+    }
+}
+
+function report_dups(tag, key, seq, n, kind,  i, j, names, nn, k, cnt) {
+    split("", names)
+    nn = 0
+    for (i = 1; i <= n; i++) {
+        for (j = 1; j <= nn; j++) if (names[j] == seq[i]) break
+        if (j > nn) names[++nn] = seq[i]
+    }
+    sort_names(names, nn)
+    cnt = 0
+    for (j = 1; j <= nn; j++) {
+        k = 0
+        for (i = 1; i <= n; i++) if (seq[i] == names[j]) k++
+        if (k > 1) {
+            printf "%s: [%s] %s %s=%s 重复 %d 次\n", file, kind, tag, key, names[j], k
+            cnt++
+        }
+    }
+    return cnt
+}
+
+function report_orphans(  cnt, i, j, names, nn, pc, vc) {
+    split("", names)
+    nn = 0
+    for (i = 1; i <= SQ_NP; i++) {
+        for (j = 1; j <= nn; j++) if (names[j] == SQ_P[i]) break
+        if (j > nn) names[++nn] = SQ_P[i]
+    }
+    for (i = 1; i <= SQ_NV; i++) {
+        for (j = 1; j <= nn; j++) if (names[j] == SQ_V[i]) break
+        if (j > nn) names[++nn] = SQ_V[i]
+    }
+    sort_names(names, nn)
+    cnt = 0
+    for (j = 1; j <= nn; j++) {
+        pc = 0
+        vc = 0
+        for (i = 1; i <= SQ_NP; i++) if (SQ_P[i] == names[j]) pc++
+        for (i = 1; i <= SQ_NV; i++) if (SQ_V[i] == names[j]) vc++
+        if (pc > vc) { printf "%s: [orphan-param] Param name=%s 没有对应的 Value\n", file, names[j]; cnt++ }
+        if (vc > pc) { printf "%s: [orphan-value] Value paramName=%s 没有对应的 Param\n", file, names[j]; cnt++ }
+    }
+    return cnt
+}
+
+# check-setup：校验 Setup 的 <Param name> 与 <Option>/<Value paramName> 两条并行序列按下标一一同名
+# （口径同 Go internal/setupcheck）：attr-name / attr-missing / duplicate-* / count /
+# orphan-param / orphan-value / index，全部按 error 计。
+# 输出 "<file>: [<kind>] <detail>"；退出码 0=通过 1=发现问题 2=出错。
+function op_check_setup(  id, i, nd, n, mism, nissue, cnt) {
+    if (errcount > 0) {
+        outln("! 解析有 " errcount " 处告警，无法校验 " file)
+        exit(2)
+    }
+    split("", SQ_P); split("", SQ_V); split("", SQ_DK); split("", SQ_DD)
+    SQ_NP = 0
+    SQ_NV = 0
+    nd = 0
+    for (id = 1; id <= nrec; id++) {
+        if (tg[id] == "Param" && !has_ancestor_tag(id, "Option")) {
+            getattr_ci(at[id], "name")
+            if (GI_WRONG != "") {
+                nd++
+                SQ_DK[nd] = "attr-name"
+                SQ_DD[nd] = "Param 的属性名写成 " GI_WRONG "（应为 name）：参数名 " GI_VAL
+            } else if (!GI_EXACT) {
+                nd++
+                SQ_DK[nd] = "attr-missing"
+                SQ_DD[nd] = "Param 缺少 name 属性"
+            }
+            if (GI_EXACT || GI_WRONG != "") SQ_P[++SQ_NP] = GI_VAL
+            continue
+        }
+        if (tg[id] == "Value") {
+            getattr_ci(at[id], "paramName")
+            if (GI_WRONG != "") {
+                nd++
+                SQ_DK[nd] = "attr-name"
+                SQ_DD[nd] = "Value 的属性名写成 " GI_WRONG "（应为 paramName）：参数名 " GI_VAL
+            } else if (!GI_EXACT) {
+                nd++
+                SQ_DK[nd] = "attr-missing"
+                SQ_DD[nd] = "Value 缺少 paramName 属性"
+            }
+            if (GI_EXACT || GI_WRONG != "") SQ_V[++SQ_NV] = GI_VAL
+            continue
+        }
+    }
+    nissue = 0
+    for (i = 1; i <= nd; i++) {
+        printf "%s: [%s] %s\n", file, SQ_DK[i], SQ_DD[i]
+        nissue++
+    }
+    if (SQ_NP == 0 && SQ_NV == 0) exit(nissue > 0 ? 1 : 0)
+
+    cnt = report_dups("Param", "name", SQ_P, SQ_NP, "duplicate-param")
+    nissue += cnt
+    cnt = report_dups("Value", "paramName", SQ_V, SQ_NV, "duplicate-value")
+    nissue += cnt
+    if (SQ_NP != SQ_NV) {
+        printf "%s: [count] Param(%d) 与 Value(%d) 数量不一致\n", file, SQ_NP, SQ_NV
+        nissue++
+    }
+    cnt = report_orphans()
+    nissue += cnt
+    n = (SQ_NP < SQ_NV) ? SQ_NP : SQ_NV
+    mism = 0
+    for (i = 1; i <= n; i++) {
+        if (SQ_P[i] == SQ_V[i]) continue
+        mism++
+        if (mism <= 10) {
+            printf "%s: [index] 第 %d 项 Param=%s 与 Value=%s 不同名\n", file, i - 1, SQ_P[i], SQ_V[i]
+            nissue++
+        }
+    }
+    if (mism > 10) {
+        printf "%s: [index] 下标不对应共 %d 处（已列出前 10 处）\n", file, mism
+        nissue++
+    }
+    exit(nissue > 0 ? 1 : 0)
+}
+
 # ---------------- 索引 op：从 master DTD 找 Control/Interlock 片段 ----------------
 
 function resolve_path(base, p) {
@@ -1092,6 +1666,9 @@ BEGIN {
     children_str = ENVIRON["ACU_CHILDREN"]
     entity = ENVIRON["ACU_ENTITY"]
     comment = ENVIRON["ACU_COMMENT"]
+    setup_attrs_str = ENVIRON["ACU_SETUP_ATTRS"]
+    before_name = ENVIRON["ACU_BEFORE"]
+    after_name = ENVIRON["ACU_AFTER"]
     noeol = (ENVIRON["ACU_NOEOL"] == "1")
     cfg = ENVIRON["ACU_CONFIG"]
     if (cfg == "") cfg = "config"
@@ -1107,7 +1684,7 @@ BEGIN {
     if (file == "") { outln("! 缺少 ACU_FILE"); exit(2) }
     if (load(file) == 0) { outln("! 文件为空: " file); exit(2) }
     scan()
-    if (errcount > 0 && op ~ /^(add-method|del-method|set-method|set-class|del-class|del-node|add-node|add-data|add-io|add-entity)$/) {
+    if (errcount > 0 && op ~ /^(add-method|del-method|set-method|set-class|del-class|del-node|add-node|add-data|add-io|add-entity|add-setup|remove-setup)$/) {
         outln("! 解析有 " errcount " 处告警，为安全起见不修改 " file)
         exit(2)
     }
@@ -1131,6 +1708,9 @@ BEGIN {
     if (op == "add-data") op_add_data()
     if (op == "add-io") op_add_io()
     if (op == "add-entity") op_add_entity()
+    if (op == "check-setup") op_check_setup()
+    if (op == "add-setup") op_add_setup()
+    if (op == "remove-setup") op_remove_setup()
 
     outln("! 未知 op: " op)
     exit(2)

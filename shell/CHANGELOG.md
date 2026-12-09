@@ -2,6 +2,50 @@
 
 版本号以 acu.sh 文件头的 `# VERSION = x.y.z` 为准；本文件自 0.2.0 起记录，不补记更早的历史。
 
+## 0.3.0 — 2026-12-09
+
+### 新增
+
+- `acu add-setup FILE [SELECTOR] PARAM [VALUE] [key=value...] [before=NAME|after=NAME]`：向 Setup 成对追加
+  `<Param name=.../>` 与其首个 `<Option>` 里的 `<Value paramName=...>VALUE</Value>`。
+  - 两侧各自按 `name` / `paramName` 判重，**只补缺失的一侧**；二次执行零字节改动（rc=1）。
+  - 默认各自落到序列末尾（Param 在首个 `<Option>` 之前、Value 在 `</Option>` 之前）；`before`/`after`
+    按基准参数名同步定位两侧（before 优先），基准在某侧找不到时退化为末尾并 `!` 告警。
+  - `<Param>` 属性按设备 Setup 的规范顺序输出（`dataObject → type → min → max → maxLength →
+    `descriptorList → units → accuracy → default`），规范外的属性按书写顺序追加；值做 XML 转义；
+    `VALUE` 省略或空串渲染成成对空标签 `<Value paramName="X"></Value>`。
+  - 找不到 `<Option>` 时只追加 `<Param>` 并 `!` 告警；anchor 下有多个 `<Option>`、或选择器命中多个 anchor
+    时整体拒绝（rc=2、不写盘）——Go 只改首个 `<Option>`，会让 Param/Value 按下标错位。
+- `acu remove-setup FILE [SELECTOR] PARAM`：成对删除 anchor 下所有 `<Param name=X>` 与其首个 `<Option>` 下
+  所有 `<Value paramName=X>`；两侧各自独立匹配（有几处删几处），都不存在 → no-op（rc=1）；多 `<Option>` 拒绝。
+- `acu check-setup FILE` / `acu check-setup-config`：Setup 的 `<Param name>` 与 `<Option>/<Value paramName>`
+  按下标一一同名校验，口径与 Go `internal/setupcheck` 一致（`count` / `orphan-param` / `orphan-value` /
+  `duplicate-param` / `duplicate-value` / `index` / `attr-name` / `attr-missing`，全部按 error 计）；
+  退出码 `0`=通过 `1`=发现问题 `2`=出错。
+
+### 变更
+
+- **编辑期错误闸门**：`finish()` 现在在任何 `parseerror` 之后拒绝输出并以 `rc=2` 结束，不再把“部分结果”
+  当成成功写盘（此前只有 `add-io` 单独做了这件事）。
+- **`element_only()` 收紧**：按行内 `<` 的个数判定元素是否独占一行。此前同一行写多个自闭合标签
+  （如 `<A/><B/>`）时 `<A/>` 会被判为“独占”，`del-node` / `add-*` 可能误伤同行邻居；现在一律判为不独占并拒绝。
+- **`scan()` 跳过处理指令与 DOCTYPE**：`<?xml ... ?>` 与 `<!DOCTYPE ... [ ... ]>`（可跨行，按引号与方括号
+  深度定位结束）整段跳过、不建树，未闭合会明确报错。此前带 XML 声明 / DOCTYPE 的文件（现场 Setup 文件常见）
+  会被判成“开标签跨行”而拒绝一切编辑。
+- 元素表新增原始属性串 `at[]`，供 Setup 原语按 `name` / `paramName` 判重，以及校验器识别大小写写错
+  （`paramname` / `Name`）与属性缺失。
+- `shell/test.sh` 新增 110 项用例（编辑期闸门、check-setup 八类问题与批量校验、add-setup 全部定位与拒绝
+  路径、remove-setup、XML 声明 / DOCTYPE），自测共 269 项。
+
+### 验证
+
+- 与 Go 二进制（`make amd64`）在 13 个临时夹具场景上做 `apply` 逐字节差分：基础追加、`before`、`after`、
+  只缺 Param、只缺 Value、无 `<Option>`、空 value、attrs 覆盖与规范外属性顺序、文本/属性转义、基准缺失退化、
+  带 XML 声明与 DOCTYPE、CRLF —— 全部逐字节一致。
+- 校验器输出与 Go `check`（`setupcheck`）在 7 个夹具上逐条一致（含 35 条问题的“已列出前 10 处”截断）。
+- 未在 bash 4.1 / gawk 3.1 上实跑；新增代码未使用 gawk 扩展（无 `asort`、三参 `match`、`length(array)`）。
+- shell 无 apply 期自检闸门（Go 的 `apply` 写盘后会跑 `setupcheck` 并以非零退出码拦截），需调用方在 apply
+  之后显式执行 `acu check-setup-config`。
 ## 0.2.0 — 2026-12-04
 
 ### 新增
