@@ -87,11 +87,11 @@ Go 版本号只维护在 [VERSION](../VERSION) 文件：tar 包名取自它（Ma
 
 **Consequences**
 
-Go 版本号只有一个来源，更新后须重新构建；运行时不依赖外部 [VERSION](../VERSION) 文件。变更还须记录到根目录 `CHANGELOG.txt`。
+Go 版本号只有一个来源，更新后须重新构建；运行时不依赖外部 [VERSION](../VERSION) 文件。变更还须记录到根目录 `CHANGELOG.md`。
 
 **Agents Should Know**
 
-- Go 版本号只改 [VERSION](../VERSION)，同时更新根目录 `CHANGELOG.txt`；不要把版本号写死进 Go 源码或构建参数。具体规则见 [版本号与更新日志](SETUP.md#版本号与更新日志)。
+- Go 版本号只改 [VERSION](../VERSION)，同时更新根目录 `CHANGELOG.md`；不要把版本号写死进 Go 源码或构建参数。具体规则见 [版本号与更新日志](SETUP.md#版本号与更新日志)。
 
 ## 5. shell 版 ACU 与 Go 主线并存
 

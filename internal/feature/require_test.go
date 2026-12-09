@@ -65,3 +65,56 @@ func TestRequireExistMethod(t *testing.T) {
 		}
 	}
 }
+
+// TestRequireSameTagSiblings 校验【同名兄弟实例】各带不同子节点时，require 守卫按
+// "任意实例完整命中"判定：<Platform><ChC><Data1/></ChC><ChC><Data2/></ChC></Platform>
+// 里 /IO/Platform/ChC/Data2 存在(exist 满足 / non-exist 不满足)。
+func TestRequireSameTagSiblings(t *testing.T) {
+	doc, err := xmldoc.Parse([]byte(`<Platform><ChC><Data1/></ChC><ChC><Data2/></ChC></Platform>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := config.Indexes{"IO": {{Path: "IO_Platform.xml", Root: doc.Roots[0]}}}
+	for _, tc := range []struct {
+		name     string
+		path     string
+		wantSkip bool // exist 语义下是否应跳过
+	}{
+		{"第二个实例的子节点", "/IO/Platform/ChC/Data2", false},
+		{"首个实例的子节点", "/IO/Platform/ChC/Data1", false},
+		{"任何实例都没有", "/IO/Platform/ChC/Data3", true},
+	} {
+		for _, kind := range []string{"exist", "non-exist"} {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				var step Step
+				if err := yaml.Unmarshal([]byte("require:\n  - "+kind+": { Target: \""+tc.path+"\" }\n"), &step); err != nil {
+					t.Fatal(err)
+				}
+				tags, notes, err := ResolveBindings(step, nil, idx)
+				wantSkip := tc.wantSkip
+				if kind == "non-exist" {
+					wantSkip = !wantSkip
+				}
+				if wantSkip {
+					var skip *Skip
+					if !errors.As(err, &skip) || !strings.Contains(skip.Reason, tc.path) {
+						t.Fatalf("期望包含路径 %s 的 Skip，得到 %v", tc.path, err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tags["Target"] != tc.path {
+					t.Fatalf("绑定=%q，期望=%q", tags["Target"], tc.path)
+				}
+				if kind == "exist" && (len(notes) != 1 || notes[0].Path != "IO_Platform.xml" || notes[0].Logical != tc.path) {
+					t.Fatalf("命中记录错误：%v", notes)
+				}
+				if kind == "non-exist" && len(notes) != 0 {
+					t.Fatalf("不存在的路径不应记录命中：%v", notes)
+				}
+			})
+		}
+	}
+}

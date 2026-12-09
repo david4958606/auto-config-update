@@ -200,9 +200,34 @@ func MasterSection(idx Indexes, domain string) (Section, bool) {
 	return Section{}, false
 }
 
+// findLogical 在 node 下按 segs 逐层查找标签，返回首个【完整命中】的节点。
+//
+// 每段只匹配结构的一层(直接子元素，不深入子孙)，但同名兄弟可以有多份：
+// 按文档顺序逐个尝试，前一个实例缺少剩余路径时继续试下一个，故
+// <ChC><Data1/></ChC><ChC><Data2/></ChC> 里的 Data2 也能命中(只看首个 ChC 会漏判)。
+// 已标记删除(Removed)的节点与实体引用不算命中(与 xmldoc.FindChild 口径一致)。
+func findLogical(node *xmldoc.Node, segs []string) *xmldoc.Node {
+	if node == nil {
+		return nil
+	}
+	if len(segs) == 0 {
+		return node
+	}
+	for _, c := range node.Children {
+		if c.Removed || c.IsEntity || c.Tag != segs[0] {
+			continue
+		}
+		if hit := findLogical(c, segs[1:]); hit != nil {
+			return hit
+		}
+	}
+	return nil
+}
+
 // ResolveLogical 把 '/IO/Ch4/Ped/CurPosDI' 解析成 (来源文件, 节点)。
 // 先按首段选索引、在"腔室标签匹配"的片段里逐个 find；片段里找不到时再按同一路径到
 // master 正文根下找(如 /Control/CleanRuleRtManager)，命中即返回，否则 ("", nil)。
+// 逐层标签查找可回溯同名兄弟实例(见 findLogical)，取首条完整命中。
 func ResolveLogical(idx Indexes, logical string) (string, *xmldoc.Node) {
 	parts := splitPath(logical)
 	if len(parts) < 2 {
@@ -213,16 +238,7 @@ func ResolveLogical(idx Indexes, logical string) (string, *xmldoc.Node) {
 		if sec.Master || sec.Root.Tag != chamber {
 			continue
 		}
-		node := sec.Root
-		ok := true
-		for _, seg := range rest {
-			node = xmldoc.FindChild(node, seg)
-			if node == nil {
-				ok = false
-				break
-			}
-		}
-		if ok && node != nil {
+		if node := findLogical(sec.Root, rest); node != nil {
 			return sec.Path, node
 		}
 	}
@@ -232,16 +248,7 @@ func ResolveLogical(idx Indexes, logical string) (string, *xmldoc.Node) {
 		if !sec.Master {
 			continue
 		}
-		node := sec.Root
-		ok := true
-		for _, seg := range append([]string{chamber}, rest...) {
-			node = xmldoc.FindChild(node, seg)
-			if node == nil {
-				ok = false
-				break
-			}
-		}
-		if ok && node != nil {
+		if node := findLogical(sec.Root, append([]string{chamber}, rest...)); node != nil {
 			return sec.Path, node
 		}
 	}
